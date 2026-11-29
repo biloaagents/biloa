@@ -1,0 +1,21 @@
+{
+  "name": "@biloa/e2e",
+  "version": "0.1.0",
+  "description": "Biloa end-to-end swaps on Elysium testnet and Hyperliquid testnet",
+  "license": "MIT",
+  "type": "module",
+  "private": true,
+  "engines": { "node": ">=22" },
+  "scripts": {
+    "build": "tsc -p tsconfig.json"
+  },
+  "dependencies": {
+    "@biloa/lp": "file:../lp",
+    "@biloa/sdk": "file:../sdk/js",
+    "viem": "2.58.8"
+  },
+  "devDependencies": {
+    "@types/node": "26.6.11",
+    "typescript": "7.0.2"
+  }
+}
