@@ -192,15 +192,27 @@ export function lockDeadline(
   headTimestamp: bigint,
   clock: Clock,
   seconds: number,
-  { maxAheadMs = 15_000, maxBehindMs = 60_000 } = {},
+  limits: { maxAheadMs?: number; maxBehindMs?: number } = {},
 ): { deadline: bigint; endsMs: number } {
-  const now = clock.now();
-  const ahead = Number(headTimestamp) * 1000 - now;
+  const core = BigInt(Math.floor(clock.now() / 1000));
+  const deadline = (headTimestamp > core ? headTimestamp : core) + BigInt(seconds);
+  return { deadline, endsMs: lockEndsMs(headTimestamp, clock, deadline, limits) };
+}
+
+/**
+ * When a lock with `deadline` ends on HyperCore's clock: later than the deadline by as much as
+ * Elysium's head lags behind. Refuses clocks too far apart to trust.
+ */
+export function lockEndsMs(
+  headTimestamp: bigint,
+  clock: Clock,
+  deadline: bigint,
+  { maxAheadMs = 15_000, maxBehindMs = 60_000 }: { maxAheadMs?: number; maxBehindMs?: number } = {},
+): number {
+  const ahead = Number(headTimestamp) * 1000 - clock.now();
   if (ahead > maxAheadMs) throw new Error(`Elysium's clock runs ${ahead} ms ahead of HyperCore's`);
   if (-ahead > maxBehindMs) throw new Error(`Elysium's head is ${-ahead} ms behind HyperCore's clock`);
-  const core = BigInt(Math.floor(now / 1000));
-  const deadline = (headTimestamp > core ? headTimestamp : core) + BigInt(seconds);
-  return { deadline, endsMs: Number(deadline) * 1000 + Math.max(0, -ahead) };
+  return Number(deadline) * 1000 + Math.max(0, -ahead);
 }
 
 /** True for an error HyperCore itself answered (a refusal), as opposed to a lost connection. */

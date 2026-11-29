@@ -32,7 +32,11 @@ import {
   newSecret,
   pointOf,
   readLock,
+  readRecord,
   revealedSecret,
+  signTerms,
+  termsDigest,
+  termsSigner,
 } from "../src/index.js";
 
 const FORK_BLOCK = 11_506_000n;
@@ -125,7 +129,7 @@ async function lockHype(amount: bigint, secret: Hex, seconds: bigint): Promise<{
     address: lock,
     abi: LOCK_ABI,
     functionName: "lock",
-    args: [payeeAccount.address, HYPE, amount, point, deadline],
+    args: [payeeAccount.address, HYPE, amount, point, deadline, "0x"],
     value: amount,
   });
   const receipt = await pub.waitForTransactionReceipt({ hash });
@@ -139,7 +143,9 @@ test("claimSafely refuses while the RPC head lags the local clock", async () => 
   const { id } = await lockHype(parseEther("1"), secret, 300n);
   const nonceBefore = await pub.getTransactionCount({ address: payeeAccount.address });
   await assert.rejects(claimSafely(pub, payee, lock, id, secret, terms(parseEther("1"))), /stale/);
-  assert.equal(await pub.getTransactionCount({ address: payeeAccount.address }), nonceBefore);
+  // It sent only a transaction of nothing for a fresh block, which stayed old; no claim.
+  assert.equal(await pub.getTransactionCount({ address: payeeAccount.address }), nonceBefore + 1);
+  assert.equal((await readLock(pub, lock, id)).state, LockState.Locked);
   // From here on the fork follows the local clock, like a live chain.
   await testClient.setNextBlockTimestamp({ timestamp: BigInt(Math.floor(Date.now() / 1000)) });
   await testClient.mine({ blocks: 1 });
@@ -209,4 +215,70 @@ test("listLps reads every registered LP", async () => {
   assert.deepEqual(listed.map((x) => [x.lp.toLowerCase(), x.endpoint.href]), want); // the private endpoint is dropped
   assert.equal((await listLps(pub, registry, { pageSize: 2n, max: 1n })).length, 1);
   await assert.rejects(listLps(pub, registry, { pageSize: 0n }), /pageSize/);
+});
+
+async function signedLockHype(amount: bigint, secret: Hex, seconds: bigint, sign = true) {
+  const point = addressOf(pointOf(secret));
+  const deadline = (await pub.getBlock()).timestamp + seconds;
+  const t = { payer: payerAccount.address, token: HYPE, amount, point, deadline } as const;
+  const sig = sign ? await signTerms(payeeAccount, chain.id, lock, t) : "0x";
+  const hash = await payer.writeContract({ address: lock, abi: LOCK_ABI, functionName: "lock", args: [payeeAccount.address, HYPE, amount, point, deadline, sig], value: amount });
+  assert.equal((await pub.waitForTransactionReceipt({ hash })).status, "success");
+  return { id: lockId(payerAccount.address, payeeAccount.address, HYPE, amount, point, deadline), deadline, t, sig };
+}
+
+test("signed terms match the contract and a claimed signed lock counts", async () => {
+  const before = await readRecord(pub, lock, payeeAccount.address);
+  const secret = newSecret();
+  const amount = parseEther("1");
+  const { id, t, sig } = await signedLockHype(amount, secret, 300n);
+  const onChain = await pub.readContract({ address: lock, abi: LOCK_ABI, functionName: "hashTerms", args: [t.payer, t.token, t.amount, t.point, t.deadline] });
+  assert.equal(termsDigest(chain.id, lock, t), onChain);
+  assert.equal(await termsSigner(chain.id, lock, t, sig), payeeAccount.address);
+  assert.equal((await readLock(pub, lock, id)).signed, true);
+  await pub.waitForTransactionReceipt({ hash: await claimSafely(pub, payee, lock, id, secret, terms(amount)) });
+  const after = await readRecord(pub, lock, payeeAccount.address);
+  assert.deepEqual(after, { ...before, claimed: before.claimed + 1n });
+});
+
+test("termsSigner applies the contract's signature rules", async () => {
+  const t = { payer: payerAccount.address, token: HYPE, amount: 1n, point: payerAccount.address, deadline: 1000n } as const;
+  const sig = await signTerms(payeeAccount, chain.id, lock, t);
+  const N = 0xfffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141n;
+  const s = BigInt(`0x${sig.slice(66, 130)}`);
+  const v = parseInt(sig.slice(130), 16);
+  const high = `${sig.slice(0, 66)}${(N - s).toString(16).padStart(64, "0")}${(v === 27 ? 28 : 27).toString(16)}` as Hex;
+  assert.equal(await termsSigner(chain.id, lock, t, high), null);
+  assert.equal(await termsSigner(chain.id, lock, t, sig.slice(0, 130) as Hex), null);
+  assert.equal(await termsSigner(chain.id, lock, t, `${sig.slice(0, 130)}1d` as Hex), null);
+  // Other terms, chain or contract recover someone else.
+  assert.notEqual(await termsSigner(chain.id, lock, { ...t, amount: 2n }, sig), payeeAccount.address);
+  assert.notEqual(await termsSigner(1, lock, t, sig), payeeAccount.address);
+  assert.notEqual(await termsSigner(chain.id, registry, t, sig), payeeAccount.address);
+  // The contract refuses the high-s twin of a valid signature, as termsSigner does.
+  const head = await pub.getBlock();
+  const live = { ...t, point: addressOf(pointOf(newSecret())), deadline: head.timestamp + 300n };
+  const good = await signTerms(payeeAccount, chain.id, lock, live);
+  const gs = BigInt(`0x${good.slice(66, 130)}`);
+  const gv = parseInt(good.slice(130), 16);
+  const twin = `${good.slice(0, 66)}${(N - gs).toString(16).padStart(64, "0")}${(gv === 27 ? 28 : 27).toString(16)}` as Hex;
+  await assert.rejects(
+    pub.simulateContract({ account: payerAccount, address: lock, abi: LOCK_ABI, functionName: "lock", args: [payeeAccount.address, HYPE, 1n, live.point, live.deadline, twin], value: 1n }),
+    /BadSignature/,
+  );
+});
+
+test("only signed locks left to expire count against the payee", async () => {
+  const before = await readRecord(pub, lock, payeeAccount.address);
+  const signed = await signedLockHype(parseEther("1"), newSecret(), 130n);
+  const unsigned = await signedLockHype(parseEther("1"), newSecret(), 140n, false);
+  assert.equal((await readLock(pub, lock, unsigned.id)).signed, false);
+  await testClient.increaseTime({ seconds: 150 });
+  await testClient.mine({ blocks: 1 });
+  for (const id of [signed.id, unsigned.id]) {
+    const hash = await payer.writeContract({ address: lock, abi: LOCK_ABI, functionName: "refund", args: [id] });
+    assert.equal((await pub.waitForTransactionReceipt({ hash })).status, "success");
+  }
+  const after = await readRecord(pub, lock, payeeAccount.address);
+  assert.deepEqual(after, { claimed: before.claimed, expired: before.expired + 1n, lastExpiry: signed.deadline });
 });

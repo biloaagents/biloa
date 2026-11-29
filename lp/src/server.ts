@@ -35,7 +35,7 @@ export function clientOf(req: IncomingMessage, behindTunnel: boolean): string {
 }
 
 export function startServer(
-  handle: (path: string, body: unknown) => Promise<unknown>,
+  handle: (path: string, body: unknown, client: string) => Promise<unknown>,
   o: {
     host: string;
     port: number;
@@ -89,7 +89,7 @@ export function startServer(
       } catch {
         return send(200, { error: "body is not JSON" });
       }
-      handle(path, body).then(
+      handle(path, body, ip).then(
         (r) => send(200, r),
         (e) => {
           o.log(`${path} refused: ${clean(e)}`);

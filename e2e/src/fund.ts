@@ -53,7 +53,7 @@ const HYPE_SYSTEM: Address = "0x2222222222222222222222222222222222222222";
 const INBOX: Address = "0x11178Df40CBf87a4343f4B3F8B09B366ceFA8Ec0";
 const ROLLUP: Address = "0xEbf08e34941fd93a0Fc1cD89dbBF7447267039Df";
 /** Delivered to Elysium in total: both shares plus room for gas. */
-const DELIVER = parseEther("0.12");
+const DELIVER = parseEther("0.13");
 const DEPOSIT = `${DIR}/fund-deposit.json`;
 const ARB = parseAbi([
   "function depositEth() payable returns (uint256)",

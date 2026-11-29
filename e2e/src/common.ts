@@ -12,8 +12,13 @@ export const CHAIN_ID = 99801;
 export const USDC: Address = "0x7d29d8047b905000459c0e80c34a26ceedcb47b2";
 export const FEE_RECIPIENT: Address = "0xCd270Fc54539265414E11E34137ec7F51AA1Cd94";
 
+/** 2: lock terms signed by the payee and records per payee (29 Nov 2026). */
+export const LOCK_VERSION = 2;
+
 export interface Deployment {
   chainId: number;
+  /** Absent in deployments of version 1. */
+  lockVersion?: number;
   lock: Address;
   registry: Address;
   usdc: Address;
@@ -55,8 +60,14 @@ export const ESCROW_FUNDS = { L: "3.1", U: "9.2" };
 /** Elysium testnet USDC (6 decimals) each side locks once: U for C-USDC, L for D-USDC. */
 export const TOKEN_FUNDS = { L: parseUnits("1.2", 6), U: parseUnits("1.2", 6) };
 
-/** Testnet HYPE each account needs on Elysium: L deploys and locks once, U locks twice (about 0.0155 each). */
-export const GAS = { L: parseEther("0.035"), U: parseEther("0.045") };
+/**
+ * Testnet HYPE each account needs on Elysium (about 0.0155 per account per run before the record
+ * checks): L deploys both contracts on a new lock version, lists itself, locks D and D-USDC (with
+ * its approval) and claims C and C-USDC; U locks C, A, C-USDC (with its approval) and G, refunds A
+ * and G, claims D and D-USDC, lists and unlists itself and sends the fees. Either may also send a
+ * transaction of nothing when Elysium is idle, to get a fresh block.
+ */
+export const GAS = { L: parseEther("0.05"), U: parseEther("0.065") };
 
 /** Stops the run unless every account holds its share of testnet HYPE on Elysium (fund.js adds it). */
 export async function assertGas(client: PublicClient, accounts: [keyof typeof GAS, Address][]) {

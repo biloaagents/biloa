@@ -67,7 +67,7 @@ async function main() {
       log(`listed ${endpoint} in the registry (tx ${hash})`);
     }
   }
-  const server = await startServer((p, b) => engine.handle(p, b), { host: c.host, port: c.port, log, behindTunnel: c.behindTunnel ?? false });
+  const server = await startServer((p, b, ip) => engine.handle(p, b, ip), { host: c.host, port: c.port, log, behindTunnel: c.behindTunnel ?? false });
   const timer = setInterval(() => void engine.tick(), 3_000);
   log(`LP ${engine.core.address} listening on ${c.host}:${c.port}`);
   const stop = () => {

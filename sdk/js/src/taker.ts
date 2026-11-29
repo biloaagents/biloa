@@ -20,7 +20,21 @@ import { generatePrivateKey, privateKeyToAccount } from "viem/accounts";
 import { type Signature, addressOf, complete, compressKey, newSecret, pointOf, presign, verifyPresig } from "./core.js";
 import { safeFetchJson } from "./endpoint.js";
 import { type Network, escrowReady, innerDigest, multiSigSigners, sendUsdc, signInner, withdrawable } from "./hypercore.js";
-import { HYPE, LOCK_ABI, LockState, claimSafely, lockId, netOfFee, readLock, revealedSecret } from "./lock.js";
+import {
+  HYPE,
+  LOCK_ABI,
+  LockState,
+  MIN_CLAIM_WINDOW,
+  claimSafely,
+  freshHead,
+  headIsStale,
+  lockId,
+  netOfFee,
+  pastDeadline,
+  readLock,
+  revealedSecret,
+  termsSigner,
+} from "./lock.js";
 import {
   type Clock,
   DAY_MS,
@@ -37,7 +51,7 @@ import {
   isRefusal,
   isSig,
   isUint,
-  lockDeadline,
+  lockEndsMs,
   openEscrow,
   submitRefundWhenOpen,
   submitTransfer,
@@ -186,9 +200,10 @@ const units = (v: string) => parseUnits(v, 8);
 const sending = new WeakMap<object, Promise<unknown>>();
 
 /** Sends one Elysium transaction at a time per wallet and waits for it to be mined. */
-function serialTx(cfg: TakerConfig, fn: () => Promise<Hex>): Promise<Hex> {
+function serialTx(cfg: TakerConfig, fn: () => Promise<Hex | null>): Promise<Hex | null> {
   const send = async () => {
     const hash = await fn();
+    if (!hash) return null; // nothing to send after all
     const r = await cfg.publicClient.waitForTransactionReceipt({ hash });
     if (r.status !== "success") throw new Error(`transaction ${hash} reverted`);
     return hash;
@@ -197,6 +212,15 @@ function serialTx(cfg: TakerConfig, fn: () => Promise<Hex>): Promise<Hex> {
   sending.set(cfg.elysium, run.catch(() => undefined));
   return run;
 }
+
+/** A transaction of nothing in the taker's queue: a new block on an idle chain. */
+const poke = (cfg: TakerConfig) => () =>
+  serialTx(cfg, async () =>
+    (await headIsStale(cfg.publicClient)) ? cfg.elysium.sendTransaction({ to: cfg.elysium.account.address, value: 0n }) : null,
+  );
+
+/** A quote must have this long left before the taker pays the escrow's activation. */
+const MIN_QUOTE_LIFE_MS = 30_000;
 
 function readQuote(raw: unknown, req: QuoteRequest, now: number, limits: typeof LIMITS): Quote {
   const lp = field<Quote["lp"]>(raw, "lp", (v) => !!v && typeof v === "object");
@@ -237,9 +261,18 @@ function readQuote(raw: unknown, req: QuoteRequest, now: number, limits: typeof 
   return q;
 }
 
-function request(cfg: TakerConfig, dir: QuoteRequest["dir"], token: Address, usdc: string): QuoteRequest {
+function request(cfg: TakerBase, dir: QuoteRequest["dir"], token: Address, usdc: string): QuoteRequest {
   const core = privateKeyToAccount(cfg.coreKey);
   return { dir, token, usdc, taker: { core: core.address, key: compressKey(core.publicKey), elysium: cfg.elysium.account.address } };
+}
+
+/** Everything a taker needs except the LP it talks to. */
+export type TakerBase = Omit<TakerConfig, "send">;
+
+/** Asks one LP for a quote and checks it against the request and the taker's limits. */
+export async function quoteFrom(cfg: TakerBase, send: Send, dir: QuoteRequest["dir"], token: Address, usdc: string): Promise<Quote> {
+  const req = request(cfg, dir, token, usdc);
+  return readQuote(await send("/quote", req), req, cfg.clock.now(), cfg.limits ?? LIMITS);
 }
 
 // --- toCore: pay on Elysium, receive USDC on HyperCore ---
@@ -249,14 +282,19 @@ function request(cfg: TakerConfig, dir: QuoteRequest["dir"], token: Address, usd
  * arrived, or "refunded" when the LP never claimed and the lock came back.
  */
 export async function swapToCore(cfg: TakerConfig, o: { token: Address; usdc: string; maxAmount: bigint }): Promise<string> {
+  return takeToCore(cfg, await quoteFrom(cfg, cfg.send, "toCore", o.token, o.usdc), o);
+}
+
+/** Takes a toCore quote from the LP behind cfg.send. */
+export async function takeToCore(cfg: TakerConfig, q: Quote, o: { token: Address; maxAmount: bigint }): Promise<string> {
   const core = privateKeyToAccount(cfg.coreKey);
-  const req = request(cfg, "toCore", o.token, o.usdc);
-  const q = readQuote(await cfg.send("/quote", req), req, cfg.clock.now(), cfg.limits ?? LIMITS);
+  if (q.dir !== "toCore" || q.token.toLowerCase() !== o.token.toLowerCase()) throw new Error("quote is for another swap");
   const amount = BigInt(q.amount);
   if (amount > o.maxAmount) throw new Error(`quote asks ${amount}, more than ${o.maxAmount}`);
   const escrow = q.escrow!;
   if (escrow.toLowerCase() === core.address.toLowerCase()) throw new Error("bad escrow");
   if (await multiSigSigners(cfg.network, escrow)) throw new Error("the quoted escrow already exists");
+  if (q.expiresAt - cfg.clock.now() < MIN_QUOTE_LIFE_MS) throw new Error("quote expires too soon to take");
   reserveEscrow(cfg.journal, q.id, escrow);
   // The taker pays the escrow's new-account fee; the LP funds only an activated escrow.
   await activateEscrow({ network: cfg.network, funder: core, escrow, clock: cfg.clock, log: cfg.log });
@@ -268,16 +306,31 @@ export async function swapToCore(cfg: TakerConfig, o: { token: Address; usdc: st
   const body = { id: q.id, signature: await signInner(core, refund, escrow, q.lp.core), claimNonce };
   const res = await sendAgainOnLoss(cfg.send, "/refund", body, cfg.log);
   const presig = field<Hex>(res, "presig", isHex(162));
+  // The LP signs the lock's terms, so the lock counts toward its record in BiloaLock.
+  const deadline = BigInt(field<string>(res, "deadline", isUint));
+  const lockSig = field<Hex>(res, "lockSig", isHex(65));
   const claim = sendUsdc(cfg.network, core.address, q.usdc, claimNonce);
   if (!verifyPresig(q.lp.key, q.lp.core, q.point!, innerDigest(claim, escrow, core.address), presig)) {
     throw new Error("LP pre-signature does not verify");
   }
+  const point = addressOf(q.point!);
+  const terms = { payer: cfg.elysium.account.address, token: o.token, amount, point, deadline };
+  const signer = await termsSigner(await cfg.publicClient.getChainId(), cfg.lock, terms, lockSig);
+  if (signer?.toLowerCase() !== q.lp.elysium.toLowerCase()) throw new Error("LP lock signature does not verify");
   await escrowReady(cfg.network, escrow, [q.lp.core, core.address], q.usdc);
 
-  const head = await cfg.publicClient.getBlock();
-  const { deadline, endsMs } = lockDeadline(head.timestamp, cfg.clock, q.timing.lockSeconds);
-  if (endsMs + q.timing.claimWindowMs > q.refundNonce - DAY_MS) throw new Error("too late to lock safely");
-  const point = addressOf(q.point!);
+  const head = await freshHead(cfg.publicClient, poke(cfg));
+  // The lock must land with the contract's claim window left (with a minute to spare), must not
+  // hold the taker's funds longer than quoted, and must end with time for the taker's claim
+  // before the LP's refund.
+  if (head.timestamp + MIN_CLAIM_WINDOW + 60n > deadline) throw new Error("too late to lock safely");
+  if (deadline > head.timestamp + BigInt(q.timing.lockSeconds) + 60n) throw new Error("LP deadline is later than quoted");
+  if (lockEndsMs(head.timestamp, cfg.clock, deadline) + q.timing.claimWindowMs > q.refundNonce - DAY_MS) throw new Error("too late to lock safely");
+  if (o.token !== HYPE) {
+    await serialTx(cfg, () => cfg.elysium.writeContract({ address: o.token, abi: erc20Abi, functionName: "approve", args: [cfg.lock, amount] }));
+    // The approval took a block; the lock must still land inside the claim window.
+    if ((await freshHead(cfg.publicClient, poke(cfg))).timestamp + MIN_CLAIM_WINDOW + 15n > deadline) throw new Error("too late to lock safely");
+  }
   const rec: ToCoreRecord = {
     dir: "toCore",
     id: q.id,
@@ -293,16 +346,13 @@ export async function swapToCore(cfg: TakerConfig, o: { token: Address; usdc: st
     fromBlock: head.number.toString(),
   };
   saveRecord(cfg.journal, rec);
-  if (o.token !== HYPE) {
-    await serialTx(cfg, () => cfg.elysium.writeContract({ address: o.token, abi: erc20Abi, functionName: "approve", args: [cfg.lock, amount] }));
-  }
   try {
     await serialTx(cfg, () =>
       cfg.elysium.writeContract({
         address: cfg.lock,
         abi: LOCK_ABI,
         functionName: "lock",
-        args: [q.lp.elysium, o.token, amount, point, deadline],
+        args: [q.lp.elysium, o.token, amount, point, deadline, lockSig],
         value: o.token === HYPE ? amount : 0n,
       }),
     );
@@ -329,9 +379,11 @@ export async function finishToCore(cfg: TakerConfig, rec: ToCoreRecord): Promise
         cfg.log("LP did not claim; lock refunded");
         return "refunded";
       }
-      if ((await cfg.publicClient.getBlock()).timestamp >= BigInt(rec.deadline)) {
+      if (pastDeadline(BigInt(rec.deadline))) {
         // Past the deadline the lock can only be refunded; a lock that never landed stays None.
-        if (state === LockState.None) {
+        // A fresh block is past the deadline too, so the refund's gas estimate sees it expired.
+        await freshHead(cfg.publicClient, poke(cfg));
+        if ((await readLock(cfg.publicClient, cfg.lock, rec.lockId)).state === LockState.None) {
           set("abandoned");
           return "abandoned";
         }
@@ -390,8 +442,12 @@ export async function finishToCore(cfg: TakerConfig, rec: ToCoreRecord): Promise
  * was claimed, or "refunded" when the LP never locked and the escrow came back.
  */
 export async function swapToElysium(cfg: TakerConfig, o: { token: Address; usdc: string; minNet: bigint }): Promise<string> {
-  const req = request(cfg, "toElysium", o.token, o.usdc);
-  const q = readQuote(await cfg.send("/quote", req), req, cfg.clock.now(), cfg.limits ?? LIMITS);
+  return takeToElysium(cfg, await quoteFrom(cfg, cfg.send, "toElysium", o.token, o.usdc), o);
+}
+
+/** Takes a toElysium quote from the LP behind cfg.send. */
+export async function takeToElysium(cfg: TakerConfig, q: Quote, o: { token: Address; minNet: bigint }): Promise<string> {
+  if (q.dir !== "toElysium" || q.token.toLowerCase() !== o.token.toLowerCase()) throw new Error("quote is for another swap");
   if (netOfFee(BigInt(q.amount)) < o.minNet) throw new Error("quote pays less than the minimum");
   const rec = await openToElysium(cfg, q, o.token, o.minNet);
   if (rec.stage !== "funded") return finishToElysium(cfg, rec);
@@ -496,7 +552,10 @@ export async function finishToElysium(cfg: TakerConfig, rec: ToElysiumRecord): P
           cfg.log(`claim: ${String(e).slice(0, 200)}`);
         }
       }
-      if ((await cfg.publicClient.getBlock()).timestamp + 30n >= deadline) break;
+      // An idle chain's head is old, so the local clock counts too.
+      const head = (await cfg.publicClient.getBlock()).timestamp;
+      const local = BigInt(Math.floor(Date.now() / 1000));
+      if ((head > local ? head : local) + 30n >= deadline) break;
       await sleep(2_000);
     }
   }

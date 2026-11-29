@@ -4,3 +4,4 @@ export * from "./hypercore.js";
 export * from "./lock.js";
 export * from "./swap.js";
 export * from "./taker.js";
+export * from "./select.js";

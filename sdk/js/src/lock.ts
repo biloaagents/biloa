@@ -4,32 +4,50 @@ import {
   type Address,
   type Chain,
   type Hex,
+  type LocalAccount,
   type PublicClient,
   type Transport,
   type WalletClient,
   encodeAbiParameters,
+  hashTypedData,
   keccak256,
   parseAbi,
+  recoverAddress,
 } from "viem";
 import { addressOf, pointOf } from "./core.js";
 import { checkEndpoint } from "./endpoint.js";
 
 export const LOCK_ABI = parseAbi([
-  "function lock(address payee, address token, uint256 amount, address point, uint256 deadline) payable returns (bytes32 id)",
+  "function lock(address payee, address token, uint256 amount, address point, uint256 deadline, bytes payeeSig) payable returns (bytes32 id)",
   "function claim(bytes32 id, uint256 secret)",
   "function refund(bytes32 id)",
   "function sendFees(address token)",
   "function pointOf(uint256 secret) pure returns (address)",
-  "function locks(bytes32 id) view returns (address payer, uint48 deadline, uint8 state, address payee, address token, uint256 amount, address point)",
+  "function locks(bytes32 id) view returns (address payer, uint48 deadline, uint8 state, bool signed, address payee, address token, uint256 amount, address point)",
+  "function records(address payee) view returns (uint64 claimed, uint64 expired, uint48 lastExpiry)",
+  "function hashTerms(address payer, address token, uint256 amount, address point, uint256 deadline) view returns (bytes32)",
+  "function MIN_CLAIM_WINDOW() view returns (uint256)",
   "function fees(address token) view returns (uint256)",
   "function usdc() view returns (address)",
   "function maxUsdc() view returns (uint256)",
   "function maxHype() view returns (uint256)",
   "function FEE_BPS() view returns (uint256)",
-  "event Locked(bytes32 indexed id, address indexed payer, address indexed payee, address token, uint256 amount, address point, uint256 deadline)",
+  "event Locked(bytes32 indexed id, address indexed payer, address indexed payee, address token, uint256 amount, address point, uint256 deadline, bool signed)",
   "event Claimed(bytes32 indexed id, uint256 secret, uint256 fee)",
   "event Refunded(bytes32 indexed id)",
   "event FeesSent(address indexed token, uint256 amount)",
+  "error BadAddress()",
+  "error UnsupportedToken()",
+  "error BadAmount()",
+  "error OverCap()",
+  "error BadDeadline()",
+  "error Exists()",
+  "error NotLocked()",
+  "error Expired()",
+  "error NotExpired()",
+  "error BadSecret()",
+  "error BadSignature()",
+  "error TransferFailed()",
 ]);
 
 export const REGISTRY_ABI = parseAbi([
@@ -42,6 +60,9 @@ export const REGISTRY_ABI = parseAbi([
 
 export const HYPE = "0x0000000000000000000000000000000000000000" as const;
 export const FEE_BPS = 3n;
+/** Seconds a signed lock must leave its payee to claim (BiloaLock.MIN_CLAIM_WINDOW). */
+export const MIN_CLAIM_WINDOW = 120n;
+const HALF_N = 0x7fffffffffffffffffffffffffffffff5d576e7357a4501ddfe92f46681b20a0n;
 
 export enum LockState {
   None = 0,
@@ -54,6 +75,7 @@ export interface LockInfo {
   payer: Address;
   deadline: bigint;
   state: LockState;
+  signed: boolean;
   payee: Address;
   token: Address;
   amount: bigint;
@@ -76,22 +98,110 @@ export function netOfFee(amount: bigint): bigint {
 }
 
 export async function readLock(client: PublicClient, lock: Address, id: Hex, blockNumber?: bigint): Promise<LockInfo> {
-  const [payer, deadline, state, payee, token, amount, point] = await client.readContract({
+  const [payer, deadline, state, signed, payee, token, amount, point] = await client.readContract({
     address: lock,
     abi: LOCK_ABI,
     functionName: "locks",
     args: [id],
     blockNumber,
   });
-  return { payer, deadline: BigInt(deadline), state: state as LockState, payee, token, amount, point };
+  return { payer, deadline: BigInt(deadline), state: state as LockState, signed, payee, token, amount, point };
 }
+
+/** The terms a payee signs so that a lock counts toward its record. */
+export interface LockTerms {
+  payer: Address;
+  token: Address;
+  amount: bigint;
+  point: Address;
+  deadline: bigint;
+}
+
+function typedTerms(chainId: number, lock: Address, t: LockTerms) {
+  return {
+    domain: { name: "BiloaLock", version: "1", chainId, verifyingContract: lock },
+    types: {
+      Terms: [
+        { name: "payer", type: "address" },
+        { name: "token", type: "address" },
+        { name: "amount", type: "uint256" },
+        { name: "point", type: "address" },
+        { name: "deadline", type: "uint256" },
+      ],
+    },
+    primaryType: "Terms",
+    message: t,
+  } as const;
+}
+
+/** Same digest as BiloaLock.hashTerms. */
+export const termsDigest = (chainId: number, lock: Address, t: LockTerms): Hex => hashTypedData(typedTerms(chainId, lock, t));
+
+export function signTerms(account: LocalAccount, chainId: number, lock: Address, t: LockTerms): Promise<Hex> {
+  return account.signTypedData(typedTerms(chainId, lock, t));
+}
+
+/** Signer of `sig` over the terms, with the contract's rules (65 bytes, low s, v 27 or 28); null if it breaks them. */
+export async function termsSigner(chainId: number, lock: Address, t: LockTerms, sig: Hex): Promise<Address | null> {
+  if (!/^0x[0-9a-fA-F]{130}$/.test(sig)) return null;
+  const s = BigInt(`0x${sig.slice(66, 130)}`);
+  const v = parseInt(sig.slice(130), 16);
+  if (s > HALF_N || (v !== 27 && v !== 28)) return null;
+  return recoverAddress({ hash: termsDigest(chainId, lock, t), signature: sig });
+}
+
+/** A payee's record in BiloaLock: signed locks it claimed, and those left to expire. */
+export interface LpRecord {
+  claimed: bigint;
+  expired: bigint;
+  /** Deadline (unix seconds) of its latest expired lock, 0 if none. */
+  lastExpiry: bigint;
+}
+
+export async function readRecord(client: PublicClient, lock: Address, payee: Address, blockNumber?: bigint): Promise<LpRecord> {
+  const [claimed, expired, lastExpiry] = await client.readContract({ address: lock, abi: LOCK_ABI, functionName: "records", args: [payee], blockNumber });
+  return { claimed: BigInt(claimed), expired: BigInt(expired), lastExpiry: BigInt(lastExpiry) };
+}
+
+const nowSeconds = () => BigInt(Math.floor(Date.now() / 1000));
+
+/** Sends a transaction of nothing to the wallet's own address and waits for it: a new block. */
+export async function selfTx(client: PublicClient, wallet: WalletClient<Transport, Chain, Account>): Promise<void> {
+  const hash = await wallet.sendTransaction({ to: wallet.account.address, value: 0n });
+  if ((await client.waitForTransactionReceipt({ hash, timeout: 60_000 })).status !== "success") throw new Error("self transaction failed");
+}
+
+/** Seconds a head block may lag the local clock before a fresh one is asked for. */
+export const HEAD_LAG = 15n;
+
+/** True while the latest block is older than `maxLagSeconds`; a queued poke checks it again before sending. */
+export async function headIsStale(client: PublicClient, maxLagSeconds = HEAD_LAG): Promise<boolean> {
+  return nowSeconds() - (await client.getBlock()).timestamp > maxLagSeconds;
+}
+
+/**
+ * The latest block, made fresh when it is older than `maxLagSeconds`. Elysium, an Arbitrum chain,
+ * makes blocks only for transactions, so an idle chain's head can be minutes old; `poke` sends one
+ * to make a new block. An RPC that is itself behind stays behind and is refused.
+ */
+export async function freshHead(client: PublicClient, poke: () => Promise<unknown>, maxLagSeconds = HEAD_LAG) {
+  let head = await client.getBlock();
+  if (nowSeconds() - head.timestamp <= maxLagSeconds) return head;
+  await poke();
+  head = await client.getBlock();
+  if (nowSeconds() - head.timestamp > maxLagSeconds) throw new Error("RPC head is stale");
+  return head;
+}
+
+/** True once a lock with `deadline` can be refunded in the next block: the local clock is well past it. */
+export const pastDeadline = (deadline: bigint, slackSeconds = 20n) => nowSeconds() >= deadline + slackSeconds;
 
 export interface ClaimOptions {
   /** Refuse to send when fewer seconds than this remain before the deadline. */
   marginSeconds: bigint;
   /** The terms the claimer agreed to; a lock with other terms is never claimed. */
   expect: { token: Address; minNet: bigint };
-  /** Refuse when the RPC's head block is older than this (default 15 s). */
+  /** Refuse when the RPC's head block is older than this after a fresh block was asked for (default 15 s). */
   maxHeadLagSeconds?: bigint;
 }
 
@@ -99,6 +209,7 @@ export interface ClaimOptions {
  * Claims a lock by revealing `secret`. A claim that lands late still reveals the secret in its
  * calldata, so it is only sent to a lock that pays the claimer the agreed terms, with
  * `marginSeconds` left by both the chain's and the local clock, after a successful simulation.
+ * On an idle chain it first sends a transaction of nothing to get a fresh block.
  */
 export async function claimSafely(
   client: PublicClient,
@@ -114,9 +225,9 @@ export async function claimSafely(
   if (info.payee.toLowerCase() !== wallet.account.address.toLowerCase()) throw new Error("lock does not pay this account");
   if (info.token.toLowerCase() !== expect.token.toLowerCase()) throw new Error("lock holds another token");
   if (netOfFee(info.amount) < expect.minNet) throw new Error("lock pays less than agreed");
-  const head = await client.getBlock();
-  const local = BigInt(Math.floor(Date.now() / 1000));
-  if (local - head.timestamp > maxHeadLagSeconds) throw new Error("RPC head is stale");
+  // Sent within the caller's one-at-a-time queue, so the extra transaction cannot race a claim.
+  const head = await freshHead(client, () => selfTx(client, wallet), maxHeadLagSeconds);
+  const local = nowSeconds();
   const now = head.timestamp > local ? head.timestamp : local;
   if (now + marginSeconds >= info.deadline) throw new Error("too close to the deadline to claim safely");
   const { request } = await client.simulateContract({
