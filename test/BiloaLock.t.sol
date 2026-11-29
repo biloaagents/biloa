@@ -48,6 +48,8 @@ contract BiloaLockTest is Test {
     address keeper = makeAddr("keeper");
     uint256 secret = 0x5ec2e7;
     address point;
+    uint256 lpKey = uint256(keccak256("biloa-test/lp"));
+    address lp = vm.addr(lpKey);
 
     event Locked(
         bytes32 indexed id,
@@ -56,7 +58,8 @@ contract BiloaLockTest is Test {
         address token,
         uint256 amount,
         address point,
-        uint256 deadline
+        uint256 deadline,
+        bool signed
     );
     event Claimed(bytes32 indexed id, uint256 secret, uint256 fee);
     event Refunded(bytes32 indexed id);
@@ -75,7 +78,8 @@ contract BiloaLockTest is Test {
 
     function _lock(address token, uint256 amount) internal returns (bytes32) {
         vm.prank(payer);
-        return lock.lock{value: token == HYPE ? amount : 0}(payee, token, amount, point, block.timestamp + 5 minutes);
+        return
+            lock.lock{value: token == HYPE ? amount : 0}(payee, token, amount, point, block.timestamp + 5 minutes, "");
     }
 
     function _held(address token) internal view returns (uint256) {
@@ -122,7 +126,7 @@ contract BiloaLockTest is Test {
         uint256 deadline = block.timestamp + 5 minutes;
         bytes32 id = keccak256(abi.encode(payer, payee, token, amount, point, deadline));
         vm.expectEmit(address(lock));
-        emit Locked(id, payer, payee, token, amount, point, deadline);
+        emit Locked(id, payer, payee, token, amount, point, deadline, false);
         assertEq(_lock(token, amount), id);
         assertEq(_held(token), amount);
 
@@ -135,7 +139,7 @@ contract BiloaLockTest is Test {
         assertEq(_bal(token, payee), amount - cut);
         assertEq(lock.fees(token), cut);
         assertEq(_held(token), cut);
-        (,, BiloaLock.State state,,,,) = lock.locks(id);
+        (,, BiloaLock.State state,,,,,) = lock.locks(id);
         assertEq(uint8(state), uint8(BiloaLock.State.Claimed));
 
         vm.expectEmit(address(lock));
@@ -214,10 +218,10 @@ contract BiloaLockTest is Test {
     function test_DeadlineBounds() public {
         vm.startPrank(payer);
         vm.expectRevert(BiloaLock.BadDeadline.selector);
-        lock.lock(payee, USDC, 1e6, point, block.timestamp);
+        lock.lock(payee, USDC, 1e6, point, block.timestamp, "");
         vm.expectRevert(BiloaLock.BadDeadline.selector);
-        lock.lock(payee, USDC, 1e6, point, block.timestamp + 1 hours + 1);
-        lock.lock(payee, USDC, 1e6, point, block.timestamp + 1 hours);
+        lock.lock(payee, USDC, 1e6, point, block.timestamp + 1 hours + 1, "");
+        lock.lock(payee, USDC, 1e6, point, block.timestamp + 1 hours, "");
         vm.stopPrank();
     }
 
@@ -249,7 +253,7 @@ contract BiloaLockTest is Test {
         lock.claim(id, secret);
         vm.prank(payer);
         vm.expectRevert(BiloaLock.Exists.selector);
-        lock.lock(payee, USDC, 1e6, point, block.timestamp + 5 minutes);
+        lock.lock(payee, USDC, 1e6, point, block.timestamp + 5 minutes, "");
     }
 
     function test_UnknownIdReverts() public {
@@ -263,13 +267,13 @@ contract BiloaLockTest is Test {
         _lock(USDC, 1e6);
         vm.prank(payer);
         vm.expectRevert(BiloaLock.Exists.selector);
-        lock.lock(payee, USDC, 1e6, point, block.timestamp + 5 minutes);
+        lock.lock(payee, USDC, 1e6, point, block.timestamp + 5 minutes, "");
     }
 
     function test_ReenteringPayeeCannotDoubleClaim() public {
         Reenter r = new Reenter();
         vm.prank(payer);
-        bytes32 id = lock.lock{value: 1e18}(address(r), HYPE, 1e18, point, block.timestamp + 5 minutes);
+        bytes32 id = lock.lock{value: 1e18}(address(r), HYPE, 1e18, point, block.timestamp + 5 minutes, "");
         r.arm(lock, id, secret);
         lock.claim(id, secret);
         // The inner claim saw the lock already settled; the payee was paid once.
@@ -282,7 +286,7 @@ contract BiloaLockTest is Test {
     function test_PayeeRejectingHypeGetsNothingPayerRefunded() public {
         address nope = address(new NoHype());
         vm.prank(payer);
-        bytes32 id = lock.lock{value: 1e18}(nope, HYPE, 1e18, point, block.timestamp + 5 minutes);
+        bytes32 id = lock.lock{value: 1e18}(nope, HYPE, 1e18, point, block.timestamp + 5 minutes, "");
         vm.expectRevert(BiloaLock.TransferFailed.selector);
         lock.claim(id, secret);
         vm.warp(block.timestamp + 5 minutes);
@@ -295,7 +299,7 @@ contract BiloaLockTest is Test {
         address nope = address(new NoHype());
         vm.deal(nope, 1e18);
         vm.prank(nope);
-        bytes32 id = lock.lock{value: 1e18}(payee, HYPE, 1e18, point, block.timestamp + 5 minutes);
+        bytes32 id = lock.lock{value: 1e18}(payee, HYPE, 1e18, point, block.timestamp + 5 minutes, "");
         vm.warp(block.timestamp + 5 minutes);
         vm.expectRevert(BiloaLock.TransferFailed.selector);
         lock.refund(id);
@@ -328,39 +332,39 @@ contract BiloaLockTest is Test {
     function test_Caps() public {
         vm.startPrank(payer);
         vm.expectRevert(BiloaLock.OverCap.selector);
-        lock.lock(payee, USDC, MAX_USDC + 1, point, block.timestamp + 5 minutes);
+        lock.lock(payee, USDC, MAX_USDC + 1, point, block.timestamp + 5 minutes, "");
         vm.expectRevert(BiloaLock.OverCap.selector);
-        lock.lock{value: MAX_HYPE + 1}(payee, HYPE, MAX_HYPE + 1, point, block.timestamp + 5 minutes);
-        lock.lock{value: MAX_HYPE}(payee, HYPE, MAX_HYPE, point, block.timestamp + 5 minutes);
+        lock.lock{value: MAX_HYPE + 1}(payee, HYPE, MAX_HYPE + 1, point, block.timestamp + 5 minutes, "");
+        lock.lock{value: MAX_HYPE}(payee, HYPE, MAX_HYPE, point, block.timestamp + 5 minutes, "");
         vm.stopPrank();
     }
 
     function test_UnsupportedToken() public {
         vm.prank(payer);
         vm.expectRevert(BiloaLock.UnsupportedToken.selector);
-        lock.lock(payee, WHYPE, 1e18, point, block.timestamp + 5 minutes);
+        lock.lock(payee, WHYPE, 1e18, point, block.timestamp + 5 minutes, "");
         vm.prank(payer);
         vm.expectRevert(BiloaLock.UnsupportedToken.selector);
-        lock.lock{value: 1e18}(payee, WHYPE, 1e18, point, block.timestamp + 5 minutes);
+        lock.lock{value: 1e18}(payee, WHYPE, 1e18, point, block.timestamp + 5 minutes, "");
     }
 
     function test_BadInputs() public {
         uint256 d = block.timestamp + 5 minutes;
         vm.startPrank(payer);
         vm.expectRevert(BiloaLock.BadAddress.selector);
-        lock.lock(address(0), USDC, 1e6, point, d);
+        lock.lock(address(0), USDC, 1e6, point, d, "");
         vm.expectRevert(BiloaLock.BadAddress.selector);
-        lock.lock(payee, USDC, 1e6, address(0), d);
+        lock.lock(payee, USDC, 1e6, address(0), d, "");
         vm.expectRevert(BiloaLock.BadAmount.selector);
-        lock.lock(payee, USDC, 0, point, d);
+        lock.lock(payee, USDC, 0, point, d, "");
         vm.expectRevert(BiloaLock.BadAmount.selector);
-        lock.lock{value: 1}(payee, USDC, 1e6, point, d);
+        lock.lock{value: 1}(payee, USDC, 1e6, point, d, "");
         vm.expectRevert(BiloaLock.BadAmount.selector);
-        lock.lock{value: 1e18 - 1}(payee, HYPE, 1e18, point, d);
+        lock.lock{value: 1e18 - 1}(payee, HYPE, 1e18, point, d, "");
         vm.expectRevert(BiloaLock.BadAmount.selector);
-        lock.lock{value: 1e18 + 1}(payee, HYPE, 1e18, point, d);
+        lock.lock{value: 1e18 + 1}(payee, HYPE, 1e18, point, d, "");
         vm.expectRevert(BiloaLock.BadAddress.selector);
-        lock.lock(address(lock), USDC, 1e6, point, d);
+        lock.lock(address(lock), USDC, 1e6, point, d, "");
         vm.stopPrank();
     }
 
@@ -369,7 +373,7 @@ contract BiloaLockTest is Test {
         deal(USDC, poor, 1e6);
         vm.prank(poor);
         vm.expectRevert(BiloaLock.TransferFailed.selector);
-        lock.lock(payee, USDC, 1e6, point, block.timestamp + 5 minutes);
+        lock.lock(payee, USDC, 1e6, point, block.timestamp + 5 minutes, "");
     }
 
     function test_ConstructorChecks() public {
@@ -404,7 +408,8 @@ contract BiloaLockTest is Test {
         for (uint256 i; i < 8; ++i) {
             uint256 amount = bound(uint256(keccak256(abi.encode(seed, i))), 1, cap);
             vm.prank(payer);
-            ids[i] = lock.lock{value: hype ? amount : 0}(payee, token, amount, point, block.timestamp + 5 minutes + i);
+            ids[i] =
+                lock.lock{value: hype ? amount : 0}(payee, token, amount, point, block.timestamp + 5 minutes + i, "");
             open += amount;
         }
         // Claims first (fees sent midway), then the remaining locks expire and are refunded.
@@ -413,7 +418,7 @@ contract BiloaLockTest is Test {
             for (uint256 i; i < 8; ++i) {
                 bool claimIt = (seed >> i) & 1 == 1;
                 if (claimIt != (pass == 0)) continue;
-                (,,,,, uint256 amount,) = lock.locks(ids[i]);
+                (,,,,,, uint256 amount,) = lock.locks(ids[i]);
                 if (claimIt) {
                     lock.claim(ids[i], secret);
                     claimed += amount;
@@ -428,5 +433,171 @@ contract BiloaLockTest is Test {
         }
         assertEq(_bal(token, payee) + _bal(token, fee) + lock.fees(token), claimed);
         assertEq(_bal(token, fee) + lock.fees(token), cut);
+    }
+
+    // --- signed locks and records ---
+
+    function _sign(uint256 key, address from, address token, uint256 amount, uint256 deadline)
+        internal
+        view
+        returns (bytes memory)
+    {
+        (uint8 v, bytes32 r, bytes32 s) = vm.sign(key, lock.hashTerms(from, token, amount, point, deadline));
+        return abi.encodePacked(r, s, v);
+    }
+
+    function _signedLock(address token, uint256 amount, uint256 deadline) internal returns (bytes32) {
+        bytes memory sig = _sign(lpKey, payer, token, amount, deadline);
+        vm.prank(payer);
+        return lock.lock{value: token == HYPE ? amount : 0}(lp, token, amount, point, deadline, sig);
+    }
+
+    function _record(address who) internal view returns (uint64 claimed, uint64 expired, uint48 lastExpiry) {
+        return lock.records(who);
+    }
+
+    function test_HashTermsIsEip712() public view {
+        bytes32 domain = keccak256(
+            abi.encode(
+                keccak256("EIP712Domain(string name,string version,uint256 chainId,address verifyingContract)"),
+                keccak256("BiloaLock"),
+                keccak256("1"),
+                uint256(99_901),
+                address(lock)
+            )
+        );
+        bytes32 terms = keccak256(
+            abi.encode(
+                keccak256("Terms(address payer,address token,uint256 amount,address point,uint256 deadline)"),
+                payer,
+                USDC,
+                uint256(7e6),
+                point,
+                uint256(1234)
+            )
+        );
+        assertEq(lock.hashTerms(payer, USDC, 7e6, point, 1234), keccak256(abi.encodePacked("\x19\x01", domain, terms)));
+    }
+
+    function test_SignedLockCountsClaim() public {
+        uint256 deadline = block.timestamp + 5 minutes;
+        bytes32 id = keccak256(abi.encode(payer, lp, USDC, uint256(2e6), point, deadline));
+        vm.expectEmit(address(lock));
+        emit Locked(id, payer, lp, USDC, 2e6, point, deadline, true);
+        assertEq(_signedLock(USDC, 2e6, deadline), id);
+        (,,, bool signed,,,,) = lock.locks(id);
+        assertTrue(signed);
+        lock.claim(id, secret);
+        (uint64 claimed, uint64 expired, uint48 last) = _record(lp);
+        assertEq(claimed, 1);
+        assertEq(expired, 0);
+        assertEq(last, 0);
+        assertEq(IERC20(USDC).balanceOf(lp), 2e6 - 2e6 * 3 / 10_000);
+    }
+
+    function test_SignedLockExpiryCounts() public {
+        uint256 later = block.timestamp + 10 minutes;
+        uint256 sooner = block.timestamp + 5 minutes;
+        bytes32 a = _signedLock(HYPE, 1e18, later);
+        bytes32 b = _signedLock(USDC, 1e6, sooner);
+        vm.warp(later);
+        lock.refund(a);
+        (uint64 claimed, uint64 expired, uint48 last) = _record(lp);
+        assertEq(expired, 1);
+        assertEq(last, later);
+        // An older deadline refunded afterwards keeps the latest expiry.
+        lock.refund(b);
+        (claimed, expired, last) = _record(lp);
+        assertEq(claimed, 0);
+        assertEq(expired, 2);
+        assertEq(last, later);
+    }
+
+    function test_UnsignedLocksAreNotCounted() public {
+        // Anyone can lock for any payee; without its signature nothing reaches its record.
+        vm.startPrank(payer);
+        bytes32 a = lock.lock(lp, USDC, 1, address(1), block.timestamp + 1, "");
+        bytes32 b = lock.lock{value: 1e18}(lp, HYPE, 1e18, point, block.timestamp + 5 minutes, "");
+        vm.stopPrank();
+        lock.claim(b, secret);
+        vm.warp(block.timestamp + 1);
+        lock.refund(a);
+        (uint64 claimed, uint64 expired, uint48 last) = _record(lp);
+        assertEq(claimed + expired + last, 0);
+    }
+
+    function test_SignatureBindsTheTerms() public {
+        uint256 d = block.timestamp + 5 minutes;
+        bytes memory sig = _sign(lpKey, payer, USDC, 1e6, d);
+        vm.startPrank(payer);
+        vm.expectRevert(BiloaLock.BadSignature.selector);
+        lock.lock(lp, USDC, 2e6, point, d, sig); // amount
+        vm.expectRevert(BiloaLock.BadSignature.selector);
+        lock.lock(lp, USDC, 1e6, address(1), d, sig); // point
+        vm.expectRevert(BiloaLock.BadSignature.selector);
+        lock.lock(lp, USDC, 1e6, point, d + 1, sig); // deadline
+        vm.expectRevert(BiloaLock.BadSignature.selector);
+        lock.lock{value: 1e6}(lp, HYPE, 1e6, point, d, sig); // token
+        vm.expectRevert(BiloaLock.BadSignature.selector);
+        lock.lock(payee, USDC, 1e6, point, d, sig); // another payee
+        vm.stopPrank();
+        // Another payer cannot use it.
+        deal(USDC, keeper, 1e6);
+        vm.startPrank(keeper);
+        IERC20(USDC).approve(address(lock), 1e6);
+        vm.expectRevert(BiloaLock.BadSignature.selector);
+        lock.lock(lp, USDC, 1e6, point, d, sig);
+        vm.stopPrank();
+        // A signature for another BiloaLock does not work here.
+        BiloaLock other = new BiloaLock(USDC, fee, MAX_USDC, MAX_HYPE);
+        (uint8 v, bytes32 r, bytes32 s) = vm.sign(lpKey, other.hashTerms(payer, USDC, 1e6, point, d));
+        vm.prank(payer);
+        vm.expectRevert(BiloaLock.BadSignature.selector);
+        lock.lock(lp, USDC, 1e6, point, d, abi.encodePacked(r, s, v));
+        // The right one works once.
+        vm.prank(payer);
+        lock.lock(lp, USDC, 1e6, point, d, sig);
+        vm.prank(payer);
+        vm.expectRevert(BiloaLock.Exists.selector);
+        lock.lock(lp, USDC, 1e6, point, d, sig);
+    }
+
+    function test_SignatureFormat() public {
+        uint256 d = block.timestamp + 5 minutes;
+        (uint8 v, bytes32 r, bytes32 s) = vm.sign(lpKey, lock.hashTerms(payer, USDC, 1e6, point, d));
+        vm.startPrank(payer);
+        // The same signature with high s is refused.
+        bytes32 highS = bytes32(N - uint256(s));
+        vm.expectRevert(BiloaLock.BadSignature.selector);
+        lock.lock(lp, USDC, 1e6, point, d, abi.encodePacked(r, highS, v == 27 ? uint8(28) : uint8(27)));
+        vm.expectRevert(BiloaLock.BadSignature.selector);
+        lock.lock(lp, USDC, 1e6, point, d, abi.encodePacked(r, s, v + 2));
+        vm.expectRevert(BiloaLock.BadSignature.selector);
+        lock.lock(lp, USDC, 1e6, point, d, abi.encodePacked(r, s));
+        vm.expectRevert(BiloaLock.BadSignature.selector);
+        lock.lock(lp, USDC, 1e6, point, d, abi.encodePacked(r, s, v, uint8(0)));
+        vm.expectRevert(BiloaLock.BadSignature.selector);
+        lock.lock(lp, USDC, 1e6, point, d, abi.encodePacked(bytes32(0), bytes32(0), uint8(27)));
+        lock.lock(lp, USDC, 1e6, point, d, abi.encodePacked(r, s, v));
+        vm.stopPrank();
+    }
+
+    function test_PayeeCannotSignItsOwnLock() public {
+        uint256 d = block.timestamp + 5 minutes;
+        (uint8 v, bytes32 r, bytes32 s) = vm.sign(lpKey, lock.hashTerms(lp, HYPE, 1e18, point, d));
+        vm.deal(lp, 1e18);
+        vm.prank(lp);
+        vm.expectRevert(BiloaLock.BadAddress.selector);
+        lock.lock{value: 1e18}(lp, HYPE, 1e18, point, d, abi.encodePacked(r, s, v));
+    }
+
+    function test_SignedLockLeavesTimeToClaim() public {
+        uint256 d = block.timestamp + 2 minutes - 1;
+        bytes memory sig = _sign(lpKey, payer, USDC, 1e6, d);
+        vm.prank(payer);
+        vm.expectRevert(BiloaLock.BadDeadline.selector);
+        lock.lock(lp, USDC, 1e6, point, d, sig);
+        assertEq(lock.MIN_CLAIM_WINDOW(), 2 minutes);
+        _signedLock(USDC, 1e6, block.timestamp + 2 minutes);
     }
 }
