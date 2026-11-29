@@ -1,0 +1,525 @@
+// Taker side of a swap, in both directions. Every check that protects the taker's funds runs
+// before anything is locked or funded, and everything needed to finish or refund a swap is
+// written to the journal first, so resumeSwaps() can complete it after a crash.
+import { dirname } from "node:path";
+import { closeSync, existsSync, fsyncSync, openSync, readFileSync, renameSync, writeSync } from "node:fs";
+import {
+  type Account,
+  type Address,
+  type Chain,
+  type Hex,
+  type PublicClient,
+  type Transport,
+  type WalletClient,
+  erc20Abi,
+  parseUnits,
+  recoverAddress,
+  serializeSignature,
+} from "viem";
+import { generatePrivateKey, privateKeyToAccount } from "viem/accounts";
+import { type Signature, addressOf, complete, compressKey, newSecret, pointOf, presign, verifyPresig } from "./core.js";
+import { safeFetchJson } from "./endpoint.js";
+import { type Network, escrowReady, innerDigest, multiSigSigners, sendUsdc, signInner, withdrawable } from "./hypercore.js";
+import { HYPE, LOCK_ABI, LockState, claimSafely, lockId, netOfFee, readLock, revealedSecret } from "./lock.js";
+import {
+  type Clock,
+  DAY_MS,
+  type Log,
+  type Quote,
+  type QuoteRequest,
+  type Timing,
+  activateEscrow,
+  drainUnconverted,
+  field,
+  isAddr,
+  isHex,
+  isNonce,
+  isRefusal,
+  isSig,
+  isUint,
+  lockDeadline,
+  openEscrow,
+  submitRefundWhenOpen,
+  submitTransfer,
+} from "./swap.js";
+
+export type Send = (path: string, body: unknown) => Promise<unknown>;
+
+/** Talks to an LP agent. LP refusals come back as { error } and are thrown here. */
+export function lpTransport(
+  endpoint: string,
+  post: (url: string, body: unknown, o: { timeoutMs: number }) => Promise<unknown> = safeFetchJson,
+): Send {
+  return async (path, body) => {
+    const res = await post(new URL(path, endpoint).toString(), body, { timeoutMs: 180_000 });
+    if (res && typeof res === "object" && "error" in res) throw new Error(`LP refused: ${String((res as { error: unknown }).error).slice(0, 300)}`);
+    return res;
+  };
+}
+
+/**
+ * Sends a request the LP answers alike when it comes twice (/refund) and sends it again when the
+ * answer was lost on the way (a proxy cuts long requests) or the LP is still busy with it. Any
+ * other LP refusal ends it.
+ */
+export async function sendAgainOnLoss(send: Send, path: string, body: unknown, log: Log, withinMs = 5 * 60_000, pauseMs = 5_000): Promise<unknown> {
+  const end = Date.now() + withinMs;
+  for (;;) {
+    try {
+      return await send(path, body);
+    } catch (e) {
+      const msg = String((e as Error).message ?? e);
+      const again = !msg.startsWith("LP refused:") || msg === "LP refused: swap is busy";
+      if (!again || Date.now() > end) throw e;
+      log(`${path} sent again after: ${msg.slice(0, 120)}`);
+      await sleep(pauseMs);
+    }
+  }
+}
+
+export interface TakerConfig {
+  network: Network;
+  /** HyperCore key: escrow signer and leader. Use a key for nothing else (its nonces must stay low). */
+  coreKey: Hex;
+  elysium: WalletClient<Transport, Chain, Account>;
+  publicClient: PublicClient;
+  lock: Address;
+  clock: Clock;
+  send: Send;
+  log: Log;
+  /** Journal file (kept 0600): escrow keys, secrets and signatures of every swap. Never delete it. */
+  journal: string;
+  /** Bounds the taker accepts for a quote's timing. */
+  limits?: { maxRefundAfterMs: number; maxLockSeconds: number; minClaimWindowMs: number };
+}
+
+// --- journal ---
+
+export interface ToCoreRecord {
+  dir: "toCore";
+  id: string;
+  /**
+   * lost: the escrow was empty before the taker's claim was sent (it came too late).
+   * unconfirmed: a claim was sent before a restart and the escrow is empty; whether that claim
+   * or the LP's refund took it is not known here.
+   */
+  stage: "locking" | "claiming" | "done" | "refunded" | "abandoned" | "lost" | "unconfirmed";
+  escrow: Address;
+  lpCore: Address;
+  usdc: string;
+  refundNonce: number;
+  claimNonce: number;
+  presig: Hex;
+  lockId: Hex;
+  deadline: string;
+  fromBlock: string;
+  claimSent?: boolean;
+}
+
+export interface ToElysiumRecord {
+  dir: "toElysium";
+  id: string;
+  stage: "opening" | "funded" | "presigned" | "done" | "refunded";
+  escrow: Address;
+  escrowKey: Hex;
+  secret: Hex;
+  usdc: string;
+  refundNonce: number;
+  lpCore: Address;
+  refundSigs: [Signature, Signature];
+  /** Nonce the LP picked for its claim. */
+  claimNonce: number;
+  token: Address;
+  minNet: string;
+  fromBlock: string;
+  lockId?: Hex;
+  deadline?: string;
+}
+
+/** Written before the taker signs anything for an escrow, so no escrow is ever signed for twice. */
+export interface SigningRecord {
+  dir: "signing";
+  id: string;
+  stage: "abandoned";
+  escrow: Address;
+}
+
+export type TakerRecord = ToCoreRecord | ToElysiumRecord | SigningRecord;
+const FINAL = ["done", "refunded", "abandoned", "lost", "unconfirmed"];
+
+export function readJournal(path: string): TakerRecord[] {
+  return existsSync(path) ? (JSON.parse(readFileSync(path, "utf8")) as TakerRecord[]) : [];
+}
+
+/** Adds or replaces a record; the file is replaced atomically and synced before this returns. */
+export function saveRecord(path: string, rec: TakerRecord) {
+  const all = readJournal(path).filter((r) => r.id !== rec.id);
+  all.push(rec);
+  const tmp = `${path}.tmp`;
+  const fd = openSync(tmp, "w", 0o600);
+  writeSync(fd, JSON.stringify(all, null, 1));
+  fsyncSync(fd);
+  closeSync(fd);
+  renameSync(tmp, path);
+  const dir = openSync(dirname(path), "r");
+  fsyncSync(dir);
+  closeSync(dir);
+}
+
+/**
+ * Records `escrow` for swap `id` before any signature for it or its address leaves the taker. An
+ * escrow already in the journal is refused: a signature for one swap must never move another's.
+ */
+export function reserveEscrow(path: string, id: string, escrow: Address) {
+  const all = readJournal(path);
+  // Quote ids come from the LP; a reused one must never replace an earlier record.
+  if (all.some((r) => r.id === id)) throw new Error("quote id was used before");
+  if (all.some((r) => r.escrow.toLowerCase() === escrow.toLowerCase())) throw new Error("escrow was used before");
+  saveRecord(path, { dir: "signing", id, stage: "abandoned", escrow });
+}
+
+// --- helpers ---
+
+const LIMITS = { maxRefundAfterMs: 30 * 60_000, maxLockSeconds: 600, minClaimWindowMs: 4 * 60_000 };
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, Math.max(0, ms)));
+const units = (v: string) => parseUnits(v, 8);
+const sending = new WeakMap<object, Promise<unknown>>();
+
+/** Sends one Elysium transaction at a time per wallet and waits for it to be mined. */
+function serialTx(cfg: TakerConfig, fn: () => Promise<Hex>): Promise<Hex> {
+  const send = async () => {
+    const hash = await fn();
+    const r = await cfg.publicClient.waitForTransactionReceipt({ hash });
+    if (r.status !== "success") throw new Error(`transaction ${hash} reverted`);
+    return hash;
+  };
+  const run = (sending.get(cfg.elysium) ?? Promise.resolve()).then(send, send);
+  sending.set(cfg.elysium, run.catch(() => undefined));
+  return run;
+}
+
+function readQuote(raw: unknown, req: QuoteRequest, now: number, limits: typeof LIMITS): Quote {
+  const lp = field<Quote["lp"]>(raw, "lp", (v) => !!v && typeof v === "object");
+  const timing = field<Timing>(raw, "timing", (v) => !!v && typeof v === "object");
+  const q: Quote = {
+    id: field(raw, "id", (v) => typeof v === "string" && /^[0-9a-f]{32}$/.test(v)),
+    dir: field(raw, "dir", (v) => v === req.dir),
+    token: field(raw, "token", (v) => typeof v === "string" && v.toLowerCase() === req.token.toLowerCase()),
+    usdc: field(raw, "usdc", (v) => v === req.usdc),
+    amount: field(raw, "amount", isUint),
+    lp: {
+      core: field(lp, "core", isAddr),
+      key: field(lp, "key", isHex(33)),
+      elysium: field(lp, "elysium", isAddr),
+    },
+    expiresAt: field(raw, "expiresAt", isNonce),
+    timing: {
+      refundAfterMs: field(timing, "refundAfterMs", isNonce),
+      lockSeconds: field(timing, "lockSeconds", isNonce),
+      claimWindowMs: field(timing, "claimWindowMs", isNonce),
+    },
+    refundNonce: field(raw, "refundNonce", isNonce),
+  };
+  if (req.dir === "toCore") {
+    q.escrow = field(raw, "escrow", isAddr);
+    q.point = field(raw, "point", isHex(33));
+    addressOf(q.point!); // a valid point
+  }
+  if (addressOf(q.lp.key).toLowerCase() !== q.lp.core.toLowerCase()) throw new Error("LP key does not match its address");
+  if (q.expiresAt <= now) throw new Error("quote expired");
+  const t = q.timing;
+  if (t.refundAfterMs > limits.maxRefundAfterMs || t.lockSeconds > limits.maxLockSeconds || t.claimWindowMs < limits.minClaimWindowMs) {
+    throw new Error("quote timing outside the taker's limits");
+  }
+  if (t.lockSeconds * 1000 + t.claimWindowMs > t.refundAfterMs) throw new Error("quote leaves no claim window");
+  const opens = q.refundNonce - DAY_MS;
+  if (Math.abs(opens - (now + t.refundAfterMs)) > 120_000) throw new Error("refund nonce does not match the quote timing");
+  return q;
+}
+
+function request(cfg: TakerConfig, dir: QuoteRequest["dir"], token: Address, usdc: string): QuoteRequest {
+  const core = privateKeyToAccount(cfg.coreKey);
+  return { dir, token, usdc, taker: { core: core.address, key: compressKey(core.publicKey), elysium: cfg.elysium.account.address } };
+}
+
+// --- toCore: pay on Elysium, receive USDC on HyperCore ---
+
+/**
+ * Pays `token` on Elysium and receives `usdc` on HyperCore. Returns "swapped" when the USDC
+ * arrived, or "refunded" when the LP never claimed and the lock came back.
+ */
+export async function swapToCore(cfg: TakerConfig, o: { token: Address; usdc: string; maxAmount: bigint }): Promise<string> {
+  const core = privateKeyToAccount(cfg.coreKey);
+  const req = request(cfg, "toCore", o.token, o.usdc);
+  const q = readQuote(await cfg.send("/quote", req), req, cfg.clock.now(), cfg.limits ?? LIMITS);
+  const amount = BigInt(q.amount);
+  if (amount > o.maxAmount) throw new Error(`quote asks ${amount}, more than ${o.maxAmount}`);
+  const escrow = q.escrow!;
+  if (escrow.toLowerCase() === core.address.toLowerCase()) throw new Error("bad escrow");
+  if (await multiSigSigners(cfg.network, escrow)) throw new Error("the quoted escrow already exists");
+  reserveEscrow(cfg.journal, q.id, escrow);
+  // The taker pays the escrow's new-account fee; the LP funds only an activated escrow.
+  await activateEscrow({ network: cfg.network, funder: core, escrow, clock: cfg.clock, log: cfg.log });
+
+  // The refund lets the LP take its own USDC back after τ; nothing more of the taker's is at stake yet.
+  // The taker leads the claim, so it picks the claim's nonce.
+  const refund = sendUsdc(cfg.network, q.lp.core, q.usdc, q.refundNonce);
+  const claimNonce = cfg.clock.now();
+  const body = { id: q.id, signature: await signInner(core, refund, escrow, q.lp.core), claimNonce };
+  const res = await sendAgainOnLoss(cfg.send, "/refund", body, cfg.log);
+  const presig = field<Hex>(res, "presig", isHex(162));
+  const claim = sendUsdc(cfg.network, core.address, q.usdc, claimNonce);
+  if (!verifyPresig(q.lp.key, q.lp.core, q.point!, innerDigest(claim, escrow, core.address), presig)) {
+    throw new Error("LP pre-signature does not verify");
+  }
+  await escrowReady(cfg.network, escrow, [q.lp.core, core.address], q.usdc);
+
+  const head = await cfg.publicClient.getBlock();
+  const { deadline, endsMs } = lockDeadline(head.timestamp, cfg.clock, q.timing.lockSeconds);
+  if (endsMs + q.timing.claimWindowMs > q.refundNonce - DAY_MS) throw new Error("too late to lock safely");
+  const point = addressOf(q.point!);
+  const rec: ToCoreRecord = {
+    dir: "toCore",
+    id: q.id,
+    stage: "locking",
+    escrow,
+    lpCore: q.lp.core,
+    usdc: q.usdc,
+    refundNonce: q.refundNonce,
+    claimNonce,
+    presig,
+    lockId: lockId(cfg.elysium.account.address, q.lp.elysium, o.token, amount, point, deadline),
+    deadline: deadline.toString(),
+    fromBlock: head.number.toString(),
+  };
+  saveRecord(cfg.journal, rec);
+  if (o.token !== HYPE) {
+    await serialTx(cfg, () => cfg.elysium.writeContract({ address: o.token, abi: erc20Abi, functionName: "approve", args: [cfg.lock, amount] }));
+  }
+  try {
+    await serialTx(cfg, () =>
+      cfg.elysium.writeContract({
+        address: cfg.lock,
+        abi: LOCK_ABI,
+        functionName: "lock",
+        args: [q.lp.elysium, o.token, amount, point, deadline],
+        value: o.token === HYPE ? amount : 0n,
+      }),
+    );
+    cfg.log(`locked ${amount} for ${q.lp.elysium} until ${deadline} (lock ${rec.lockId})`);
+  } catch (e) {
+    // The lock may still have landed; the lock's state decides what happens next.
+    cfg.log(`lock transaction: ${String(e).slice(0, 200)}`);
+  }
+  // The LP also finds the lock on its own; a failed notice changes nothing.
+  await cfg.send("/locked", { id: q.id, deadline: rec.deadline }).catch((e) => cfg.log(`LP notice failed: ${String(e)}`));
+  return finishToCore(cfg, rec);
+}
+
+/** Waits for the LP's claim and takes the escrow, or refunds the lock after its deadline. */
+export async function finishToCore(cfg: TakerConfig, rec: ToCoreRecord): Promise<string> {
+  const core = privateKeyToAccount(cfg.coreKey);
+  const set = (stage: ToCoreRecord["stage"]) => saveRecord(cfg.journal, Object.assign(rec, { stage }));
+  if (rec.stage === "locking") {
+    for (;;) {
+      const state = (await readLock(cfg.publicClient, cfg.lock, rec.lockId)).state;
+      if (state === LockState.Claimed) break;
+      if (state === LockState.Refunded) {
+        set("refunded");
+        cfg.log("LP did not claim; lock refunded");
+        return "refunded";
+      }
+      if ((await cfg.publicClient.getBlock()).timestamp >= BigInt(rec.deadline)) {
+        // Past the deadline the lock can only be refunded; a lock that never landed stays None.
+        if (state === LockState.None) {
+          set("abandoned");
+          return "abandoned";
+        }
+        const id = rec.lockId;
+        await serialTx(cfg, () => cfg.elysium.writeContract({ address: cfg.lock, abi: LOCK_ABI, functionName: "refund", args: [id] })).catch(
+          (e) => cfg.log(`lock refund: ${String(e).slice(0, 200)}`),
+        );
+      }
+      await sleep(2_000);
+    }
+    set("claiming");
+  }
+  if (rec.stage !== "claiming") return rec.stage;
+
+  const secret = await revealedSecret(cfg.publicClient, cfg.lock, rec.lockId, BigInt(rec.fromBlock));
+  if (!secret) throw new Error("claimed lock without a secret");
+  const claim = sendUsdc(cfg.network, core.address, rec.usdc, rec.claimNonce);
+  const lpSig = complete(rec.presig, secret, innerDigest(claim, rec.escrow, core.address), rec.lpCore);
+  const own = await signInner(core, claim, rec.escrow, core.address);
+  const users = [rec.lpCore, core.address];
+  // The claim must land before the LP's refund opens; only transport errors are retried.
+  for (;;) {
+    if (units(await withdrawable(cfg.network, rec.escrow)) < units(rec.usdc)) {
+      if (rec.claimSent) {
+        set("unconfirmed");
+        cfg.log("escrow already empty after a claim sent before a restart");
+        return "unconfirmed";
+      }
+      set("lost");
+      throw new Error("the escrow was emptied before the claim was sent");
+    }
+    if (!rec.claimSent) saveRecord(cfg.journal, Object.assign(rec, { claimSent: true }));
+    try {
+      await submitTransfer({ network: cfg.network, leader: core, escrow: rec.escrow, users, action: claim, signatures: [lpSig, own] });
+      break;
+    } catch (e) {
+      if (isRefusal(e)) throw e;
+      cfg.log(`claim submit: ${String(e).slice(0, 200)}; retrying`);
+      await sleep(3_000);
+    }
+  }
+  const end = Date.now() + 90_000;
+  while (units(await withdrawable(cfg.network, rec.escrow)) >= units(rec.usdc)) {
+    if (Date.now() > end) throw new Error("escrow still full after the claim");
+    await sleep(2_000);
+  }
+  set("done");
+  cfg.log(`received ${rec.usdc} USDC on HyperCore`);
+  return "swapped";
+}
+
+// --- toElysium: pay USDC on HyperCore, receive on Elysium ---
+
+/**
+ * Pays `usdc` on HyperCore and receives `token` on Elysium. Returns "swapped" when the token
+ * was claimed, or "refunded" when the LP never locked and the escrow came back.
+ */
+export async function swapToElysium(cfg: TakerConfig, o: { token: Address; usdc: string; minNet: bigint }): Promise<string> {
+  const req = request(cfg, "toElysium", o.token, o.usdc);
+  const q = readQuote(await cfg.send("/quote", req), req, cfg.clock.now(), cfg.limits ?? LIMITS);
+  if (netOfFee(BigInt(q.amount)) < o.minNet) throw new Error("quote pays less than the minimum");
+  const rec = await openToElysium(cfg, q, o.token, o.minNet);
+  if (rec.stage !== "funded") return finishToElysium(cfg, rec);
+
+  // The LP leads the claim and picked its nonce in /escrow.
+  const claimNonce = rec.claimNonce;
+  const claim = sendUsdc(cfg.network, q.lp.core, q.usdc, claimNonce);
+  const pre = presign(cfg.coreKey, pointOf(rec.secret), innerDigest(claim, rec.escrow, q.lp.core));
+  try {
+    const locked = await sendAgainOnLoss(cfg.send, "/presig", { id: q.id, presig: pre }, cfg.log);
+    const deadline = field<string>(locked, "deadline", isUint);
+    const id = lockId(q.lp.elysium, cfg.elysium.account.address, o.token, BigInt(q.amount), addressOf(pointOf(rec.secret)), BigInt(deadline));
+    saveRecord(cfg.journal, Object.assign(rec, { stage: "presigned", lockId: id, deadline }));
+  } catch (e) {
+    cfg.log(`LP did not lock: ${String(e).slice(0, 200)}`);
+  }
+  return finishToElysium(cfg, rec);
+}
+
+/**
+ * Takes a toElysium quote up to a funded 2-of-2 escrow: the LP's refund signature is checked
+ * and journaled with the escrow key and the secret before any USDC moves. Exported for tests
+ * that stop a swap at this point.
+ */
+export async function openToElysium(
+  cfg: TakerConfig,
+  q: Quote,
+  token: Address,
+  minNet: bigint,
+): Promise<ToElysiumRecord> {
+  const core = privateKeyToAccount(cfg.coreKey);
+  const escrowKey = generatePrivateKey();
+  const escrow = privateKeyToAccount(escrowKey).address;
+  reserveEscrow(cfg.journal, q.id, escrow);
+  const secret = newSecret();
+  const res = await cfg.send("/escrow", { id: q.id, escrow, point: pointOf(secret) });
+  const lpSig = field<Signature>(res, "refundSignature", isSig);
+  const claimNonce = field<number>(res, "claimNonce", isNonce);
+  const refund = sendUsdc(cfg.network, core.address, q.usdc, q.refundNonce);
+  const digest = innerDigest(refund, escrow, core.address);
+  const signer = await recoverAddress({ hash: digest, signature: serializeSignature({ r: lpSig.r, s: lpSig.s, v: BigInt(lpSig.v) }) });
+  if (signer.toLowerCase() !== q.lp.core.toLowerCase()) throw new Error("LP refund signature does not verify");
+  const rec = {
+    dir: "toElysium" as const,
+    id: q.id,
+    stage: "opening" as ToElysiumRecord["stage"],
+    escrow,
+    escrowKey,
+    secret,
+    usdc: q.usdc,
+    refundNonce: q.refundNonce,
+    lpCore: q.lp.core,
+    refundSigs: [lpSig, await signInner(core, refund, escrow, core.address)] as [Signature, Signature],
+    token,
+    minNet: minNet.toString(),
+    fromBlock: (await cfg.publicClient.getBlockNumber({ cacheTime: 0 })).toString(),
+    claimNonce,
+  };
+  saveRecord(cfg.journal, rec);
+  try {
+    await openEscrow({ network: cfg.network, funder: core, escrowKey, users: [q.lp.core, core.address], amount: q.usdc, clock: cfg.clock, log: cfg.log });
+  } catch (e) {
+    cfg.log(`escrow setup failed: ${String(e).slice(0, 200)}`);
+    return rec;
+  }
+  saveRecord(cfg.journal, Object.assign(rec, { stage: "funded" }));
+  return rec;
+}
+
+/** Claims the LP's lock, or brings the escrow back: at once if it was never converted, else after τ. */
+export async function finishToElysium(cfg: TakerConfig, rec: ToElysiumRecord): Promise<string> {
+  const core = privateKeyToAccount(cfg.coreKey);
+  const set = (stage: ToElysiumRecord["stage"]) => saveRecord(cfg.journal, Object.assign(rec, { stage }));
+  if (rec.stage === "opening") {
+    // Nothing was pre-signed yet, so an unconverted escrow comes back right away.
+    if (await drainUnconverted({ network: cfg.network, escrowKey: rec.escrowKey, to: core.address, clock: cfg.clock, log: cfg.log })) {
+      set("refunded");
+      return "refunded";
+    }
+    set("funded");
+  }
+  if (rec.stage === "presigned" && rec.lockId && rec.deadline) {
+    const deadline = BigInt(rec.deadline);
+    for (;;) {
+      const lock = await readLock(cfg.publicClient, cfg.lock, rec.lockId);
+      if (lock.state === LockState.Claimed) {
+        set("done");
+        return "swapped";
+      }
+      if (lock.state === LockState.Locked) {
+        try {
+          const id = rec.lockId;
+          const secret = rec.secret;
+          await serialTx(cfg, () =>
+            claimSafely(cfg.publicClient, cfg.elysium, cfg.lock, id, secret, { marginSeconds: 30n, expect: { token: rec.token, minNet: BigInt(rec.minNet) } }),
+          );
+          set("done");
+          cfg.log(`claimed ${netOfFee(lock.amount)} on Elysium`);
+          return "swapped";
+        } catch (e) {
+          // A refused claim sends nothing; a sent one shows up as Claimed on the next read.
+          cfg.log(`claim: ${String(e).slice(0, 200)}`);
+        }
+      }
+      if ((await cfg.publicClient.getBlock()).timestamp + 30n >= deadline) break;
+      await sleep(2_000);
+    }
+  }
+  if (rec.stage === "done" || rec.stage === "refunded") return rec.stage;
+
+  // Not claimed: the pre-signed refund brings the escrow back once τ has passed.
+  if (units(await withdrawable(cfg.network, rec.escrow)) >= units(rec.usdc)) {
+    cfg.log("taking the escrow back after the refund window");
+    const refund = sendUsdc(cfg.network, core.address, rec.usdc, rec.refundNonce);
+    const users = [rec.lpCore, core.address];
+    try {
+      await submitRefundWhenOpen({ network: cfg.network, leader: core, escrow: rec.escrow, users, action: refund, signatures: rec.refundSigs, clock: cfg.clock, log: cfg.log });
+    } catch (e) {
+      if (units(await withdrawable(cfg.network, rec.escrow)) >= units(rec.usdc)) throw e;
+    }
+  }
+  set("refunded");
+  return "refunded";
+}
+
+/** Finishes every swap in the journal that a crash or an error left open. */
+export async function resumeSwaps(cfg: TakerConfig): Promise<{ id: string; result: string }[]> {
+  const open = readJournal(cfg.journal).filter((r): r is ToCoreRecord | ToElysiumRecord => r.dir !== "signing" && !FINAL.includes(r.stage));
+  const done = await Promise.allSettled(open.map((r) => (r.dir === "toCore" ? finishToCore(cfg, r) : finishToElysium(cfg, r))));
+  return done.map((d, i) => ({ id: open[i]!.id, result: d.status === "fulfilled" ? d.value : `failed: ${String(d.reason).slice(0, 200)}` }));
+}

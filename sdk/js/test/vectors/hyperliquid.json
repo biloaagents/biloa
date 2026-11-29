@@ -1,0 +1,341 @@
+{
+  "sdk": "hyperliquid-python-sdk 0.24.1",
+  "keys": {
+    "lp": "0x1111111111111111111111111111111111111111111111111111111111111111",
+    "taker": "0x2222222222222222222222222222222222222222222222222222222222222222",
+    "escrow": "0x3333333333333333333333333333333333333333333333333333333333333333"
+  },
+  "addresses": {
+    "lp": "0x19e7e376e7c213b7e7e7e46cc70a5dd086daff2a",
+    "taker": "0x1563915e194d8cfba1943570603f7606a3115508",
+    "escrow": "0x5cbdd86a2fa8dc4bddd8a8f69dba48572eec07fb"
+  },
+  "cases": [
+    {
+      "mainnet": true,
+      "amount": "1000.0",
+      "nonce": 1795774153000,
+      "innerAction": {
+        "type": "sendAsset",
+        "signatureChainId": "0x66eee",
+        "hyperliquidChain": "Mainnet",
+        "destination": "0x1563915e194d8cfba1943570603f7606a3115508",
+        "sourceDex": "",
+        "destinationDex": "",
+        "token": "USDC:0x6d1e7cde53ba9467b783cb7c530ce054",
+        "amount": "1000.0",
+        "fromSubAccount": "",
+        "nonce": 1795774153000
+      },
+      "innerDigest": "0xe6d724735db77545554cef5f911505c9150c0937d21da094f8a3928c10da6b89",
+      "innerSignatures": [
+        {
+          "r": "0xf10946f152cf0624d8904701f15aa920dc96220ab8335aa81ced48afa6cd4f6d",
+          "s": "0x58a94ccea0b35c3aa1d67303b3a11a00bd8c0f7aeb587cc5b1f1435c6ddc253",
+          "v": 28
+        },
+        {
+          "r": "0xb0add2febf0487b1d8a4df554551c414d85315829e571b96c89936e3a2091cd",
+          "s": "0x2be52bb1595e8ab067d7e6d7560743c05dbbb741839493e0d9147b0ba923eaf6",
+          "v": 27
+        }
+      ],
+      "multiSigAction": {
+        "type": "multiSig",
+        "signatureChainId": "0x66eee",
+        "signatures": [
+          {
+            "r": "0xf10946f152cf0624d8904701f15aa920dc96220ab8335aa81ced48afa6cd4f6d",
+            "s": "0x58a94ccea0b35c3aa1d67303b3a11a00bd8c0f7aeb587cc5b1f1435c6ddc253",
+            "v": 28
+          },
+          {
+            "r": "0xb0add2febf0487b1d8a4df554551c414d85315829e571b96c89936e3a2091cd",
+            "s": "0x2be52bb1595e8ab067d7e6d7560743c05dbbb741839493e0d9147b0ba923eaf6",
+            "v": 27
+          }
+        ],
+        "payload": {
+          "multiSigUser": "0x5cbdd86a2fa8dc4bddd8a8f69dba48572eec07fb",
+          "outerSigner": "0x1563915e194d8cfba1943570603f7606a3115508",
+          "action": {
+            "type": "sendAsset",
+            "signatureChainId": "0x66eee",
+            "hyperliquidChain": "Mainnet",
+            "destination": "0x1563915e194d8cfba1943570603f7606a3115508",
+            "sourceDex": "",
+            "destinationDex": "",
+            "token": "USDC:0x6d1e7cde53ba9467b783cb7c530ce054",
+            "amount": "1000.0",
+            "fromSubAccount": "",
+            "nonce": 1795774153000
+          }
+        }
+      },
+      "multiSigActionHash": "0x6f9b942551c8d8e47c10c8c2ffa06c8f274c9c3637bdef592552a08dd9c859e6",
+      "outerSignature": {
+        "r": "0x3c6a2f0f4ff5db56b13c065ac3d544fea38d69e2ee91fa99ee7f5fd494980020",
+        "s": "0x7fd1051cd8fcbd3225602c7452fc17f905da2bef1b321d90ff27eeadfca02467",
+        "v": 28
+      },
+      "convertAction": {
+        "type": "convertToMultiSigUser",
+        "signers": "{\"authorizedUsers\": [\"0x1563915e194d8cfba1943570603f7606a3115508\", \"0x19e7e376e7c213b7e7e7e46cc70a5dd086daff2a\"], \"threshold\": 2}",
+        "nonce": 1795774153000,
+        "signatureChainId": "0x66eee",
+        "hyperliquidChain": "Mainnet"
+      },
+      "convertSignature": {
+        "r": "0xd98a5176f3e712c1aefcf99608db1abe20b1f5a8e1e30d50a7c349352cbb9146",
+        "s": "0x56dc6dbe9fe026380946b634013d22355bbffe873be22562c7f7a0b324aac0d1",
+        "v": 27
+      },
+      "modeAction": {
+        "type": "userSetAbstraction",
+        "user": "0x5cbdd86a2fa8dc4bddd8a8f69dba48572eec07fb",
+        "abstraction": "disabled",
+        "nonce": 1795774153000,
+        "signatureChainId": "0x66eee",
+        "hyperliquidChain": "Mainnet"
+      },
+      "modeSignature": {
+        "r": "0xf9fc67f035dfec7768afcee37ca2ef79963f2bb763a8e19172e1e1d95f96ef9e",
+        "s": "0x22a796429cd2a042d43131eb53eff4da80aa7b7b1f7ada5be1c05d0bf07f3df7",
+        "v": 27
+      },
+      "fundAction": {
+        "destination": "0x5cbdd86a2fa8dc4bddd8a8f69dba48572eec07fb",
+        "amount": "1000.0",
+        "time": 1795774153000,
+        "type": "usdSend",
+        "signatureChainId": "0x66eee",
+        "hyperliquidChain": "Mainnet"
+      },
+      "fundSignature": {
+        "r": "0x6bfd8c18fc6432912c65ae7fd3c695318e9256b0f85580468e66c1c5a3a3388b",
+        "s": "0x379bf91ce08fa84ef118756f8f2ff93b678311d1428459defdb45b31ffc6a043",
+        "v": 27
+      },
+      "noopNonce": 1795774153007,
+      "noopSignature": {
+        "r": "0x98006f7a4bc0737cf128a82a66359e22debfd56f1e30b12ea0f2110bde26a6e9",
+        "s": "0x5ff07198c89a2002b4e122c1101e2f1318dcb94944328c5e445595145e9ef88d",
+        "v": 28
+      },
+      "moveAction": {
+        "type": "usdClassTransfer",
+        "amount": "1000.0",
+        "toPerp": true,
+        "nonce": 1795774153009,
+        "signatureChainId": "0x66eee",
+        "hyperliquidChain": "Mainnet"
+      },
+      "moveSignature": {
+        "r": "0x4a2d690002f03dbc028659045ce9fc6f9b8d465faeefa2d18dd92b8777d1961b",
+        "s": "0x80a50c04a974772d3d16116100cb8e6993e7aa96d482db8b12ea96f45d2d2a2",
+        "v": 28
+      },
+      "orderAction": {
+        "type": "order",
+        "orders": [
+          {
+            "a": 11035,
+            "b": true,
+            "p": "185.33",
+            "s": "0.12",
+            "r": false,
+            "t": {
+              "limit": {
+                "tif": "Ioc"
+              }
+            }
+          }
+        ],
+        "grouping": "na"
+      },
+      "orderNonce": 1795774153011,
+      "orderSignature": {
+        "r": "0x544d62025f7799f3081a71205cad0f5804bce5e6f8d3bb94db5ba756ecf794fd",
+        "s": "0x792818db48fcf58a502f06425a71d2a629f91810fa38b2cfc25c4abdbdc902ab",
+        "v": 28
+      },
+      "spotAction": {
+        "destination": "0x2222222222222222222222222222222222222222",
+        "amount": "0.12",
+        "token": "HYPE:0x7317beb7cceed72ef0b346074cc8e7ab",
+        "time": 1795774153013,
+        "type": "spotSend",
+        "signatureChainId": "0x66eee",
+        "hyperliquidChain": "Mainnet"
+      },
+      "spotSignature": {
+        "r": "0x6f9181f2a4b480ab24c83e566beb00731ada7e30ca0eb273147d0b3d1742d708",
+        "s": "0x3adc324fc9736f0259fb3de6eb82de265b2f0938b8b0ffaaae9824eeceb33b90",
+        "v": 27
+      }
+    },
+    {
+      "mainnet": false,
+      "amount": "1.5",
+      "nonce": 1795860553120,
+      "innerAction": {
+        "type": "sendAsset",
+        "signatureChainId": "0x66eee",
+        "hyperliquidChain": "Testnet",
+        "destination": "0x1563915e194d8cfba1943570603f7606a3115508",
+        "sourceDex": "",
+        "destinationDex": "",
+        "token": "USDC:0xeb62eee3685fc4c43992febcd9e75443",
+        "amount": "1.5",
+        "fromSubAccount": "",
+        "nonce": 1795860553120
+      },
+      "innerDigest": "0x0b3b91d84ca57ec92c454ae658b96d6a03e55380167ffd11c117dcb827bffcdc",
+      "innerSignatures": [
+        {
+          "r": "0x1f13ab4bf542df08ad2a66d0f27e0317bf8d03eb722173792b3c95b6ba71cc1e",
+          "s": "0x309a4bab99ddc8956c8ae97a221af8c97fc1c1225d620931f0468d0e06f6d7b9",
+          "v": 27
+        },
+        {
+          "r": "0x1e51a1e31a6bf17bcaddce43182185d6dc77568b33c6beecc104ecc6b96cbab",
+          "s": "0x45da7ca6a7cc40199d06cdd2848d5ed16aba4869cf534edd386f93e7a55e9b59",
+          "v": 28
+        }
+      ],
+      "multiSigAction": {
+        "type": "multiSig",
+        "signatureChainId": "0x66eee",
+        "signatures": [
+          {
+            "r": "0x1f13ab4bf542df08ad2a66d0f27e0317bf8d03eb722173792b3c95b6ba71cc1e",
+            "s": "0x309a4bab99ddc8956c8ae97a221af8c97fc1c1225d620931f0468d0e06f6d7b9",
+            "v": 27
+          },
+          {
+            "r": "0x1e51a1e31a6bf17bcaddce43182185d6dc77568b33c6beecc104ecc6b96cbab",
+            "s": "0x45da7ca6a7cc40199d06cdd2848d5ed16aba4869cf534edd386f93e7a55e9b59",
+            "v": 28
+          }
+        ],
+        "payload": {
+          "multiSigUser": "0x5cbdd86a2fa8dc4bddd8a8f69dba48572eec07fb",
+          "outerSigner": "0x1563915e194d8cfba1943570603f7606a3115508",
+          "action": {
+            "type": "sendAsset",
+            "signatureChainId": "0x66eee",
+            "hyperliquidChain": "Testnet",
+            "destination": "0x1563915e194d8cfba1943570603f7606a3115508",
+            "sourceDex": "",
+            "destinationDex": "",
+            "token": "USDC:0xeb62eee3685fc4c43992febcd9e75443",
+            "amount": "1.5",
+            "fromSubAccount": "",
+            "nonce": 1795860553120
+          }
+        }
+      },
+      "multiSigActionHash": "0x693abf4d87bdfa9ace068c0b9dbadd6ecd6b3b47aa1727ab5f3a456eaf0c2745",
+      "outerSignature": {
+        "r": "0x29c45314c989bfef7f6ba30c9326b71b1e63c96d101c9e6849c637fc845a9032",
+        "s": "0x45267bcab70d8cc165e202b7d5e215669c8754db883c9caa2c29bcfbff0b189e",
+        "v": 28
+      },
+      "convertAction": {
+        "type": "convertToMultiSigUser",
+        "signers": "{\"authorizedUsers\": [\"0x1563915e194d8cfba1943570603f7606a3115508\", \"0x19e7e376e7c213b7e7e7e46cc70a5dd086daff2a\"], \"threshold\": 2}",
+        "nonce": 1795860553120,
+        "signatureChainId": "0x66eee",
+        "hyperliquidChain": "Testnet"
+      },
+      "convertSignature": {
+        "r": "0x286901fbdbb45dbce65d3bbbcd355f8d380295ec26fa04b51807de8f15d2c595",
+        "s": "0x70b60123b74ad0d3cda99b567f0d8566f99e7769d820ba7c953d9e056573cead",
+        "v": 27
+      },
+      "modeAction": {
+        "type": "userSetAbstraction",
+        "user": "0x5cbdd86a2fa8dc4bddd8a8f69dba48572eec07fb",
+        "abstraction": "disabled",
+        "nonce": 1795860553120,
+        "signatureChainId": "0x66eee",
+        "hyperliquidChain": "Testnet"
+      },
+      "modeSignature": {
+        "r": "0x7ccfffe7d2508b0afc9c58b966681691a3b6f9cd569eec5dcbe4120d59d6d24e",
+        "s": "0x38c5e5423acfa694636e4c6f98be1eeee9d173b4d82fac86368a0534952e810f",
+        "v": 27
+      },
+      "fundAction": {
+        "destination": "0x5cbdd86a2fa8dc4bddd8a8f69dba48572eec07fb",
+        "amount": "1.5",
+        "time": 1795860553120,
+        "type": "usdSend",
+        "signatureChainId": "0x66eee",
+        "hyperliquidChain": "Testnet"
+      },
+      "fundSignature": {
+        "r": "0x66409d1f1c7f97f99a57a740e64e14e7b19e1348da8838fcf6f4bd0d6741bfea",
+        "s": "0x2688b0628e66c029e86e330d48ac55f0047b71a3110db069142283358ed7e050",
+        "v": 28
+      },
+      "noopNonce": 1795860553127,
+      "noopSignature": {
+        "r": "0xb13494637e9ea8482c166db6b13b6802eb5188f4d3aa538535bf20a1dc91b6a0",
+        "s": "0x9e3dfe33c35ace469382e338117f0041c140cbc22c9cd4bca312129a1139f92",
+        "v": 28
+      },
+      "moveAction": {
+        "type": "usdClassTransfer",
+        "amount": "1.5",
+        "toPerp": true,
+        "nonce": 1795860553129,
+        "signatureChainId": "0x66eee",
+        "hyperliquidChain": "Testnet"
+      },
+      "moveSignature": {
+        "r": "0x2256295b055bf8b476228e46c103c6762d36c64f8e14ff4f89fbe11cde72cf47",
+        "s": "0x375340f30c42fe01598e8eea2983a861ad648e3add7e33b87b904ca84464a991",
+        "v": 27
+      },
+      "orderAction": {
+        "type": "order",
+        "orders": [
+          {
+            "a": 11035,
+            "b": true,
+            "p": "185.33",
+            "s": "0.12",
+            "r": false,
+            "t": {
+              "limit": {
+                "tif": "Ioc"
+              }
+            }
+          }
+        ],
+        "grouping": "na"
+      },
+      "orderNonce": 1795860553131,
+      "orderSignature": {
+        "r": "0x96891c528ea4ed5263403d798975f69835f9dd18b0648a94cb9b65da50abd461",
+        "s": "0x6f429564120ee7146805e6f6af137376080f4c47e3cdb90886d32930386e41e9",
+        "v": 28
+      },
+      "spotAction": {
+        "destination": "0x2222222222222222222222222222222222222222",
+        "amount": "0.12",
+        "token": "HYPE:0x7317beb7cceed72ef0b346074cc8e7ab",
+        "time": 1795860553133,
+        "type": "spotSend",
+        "signatureChainId": "0x66eee",
+        "hyperliquidChain": "Testnet"
+      },
+      "spotSignature": {
+        "r": "0xd2b0f4b8ba8fa51df5330fcf88aada82cd006071020d32426a53b43a297b06d3",
+        "s": "0x38546c363ec2435c1ab9ab82d6c47c098ae3a93e15420ada21abff5962164efe",
+        "v": 27
+      }
+    }
+  ]
+}
