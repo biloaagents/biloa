@@ -1,0 +1,29 @@
+[package]
+name = "biloa-core"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+license = "MIT"
+description = "ECDSA adaptor signatures for Biloa atomic swaps between Elysium and HyperCore"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[features]
+wasm = ["dep:wasm-bindgen", "dep:js-sys", "dep:hex", "getrandom/js"]
+
+[dependencies]
+ecdsa_fun = { version = "=0.12.0", default-features = false, features = ["std", "adaptor"] }
+rand_chacha = { version = "0.3", default-features = false }
+rand_core = { version = "0.6", features = ["getrandom"] }
+getrandom = "0.2"
+sha2 = "0.10"
+sha3 = "0.10"
+k256 = { version = "0.13", default-features = false, features = ["ecdsa", "std"] }
+wasm-bindgen = { version = "0.2", optional = true }
+hex = { version = "0.4", optional = true }
+js-sys = { version = "0.3", optional = true }
+
+[profile.release]
+opt-level = "s"
+lto = true
