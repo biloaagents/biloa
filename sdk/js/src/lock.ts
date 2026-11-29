@@ -9,6 +9,7 @@ import {
   type Transport,
   type WalletClient,
   encodeAbiParameters,
+  erc20Abi,
   hashTypedData,
   keccak256,
   parseAbi,
@@ -169,6 +170,37 @@ const nowSeconds = () => BigInt(Math.floor(Date.now() / 1000));
 export async function selfTx(client: PublicClient, wallet: WalletClient<Transport, Chain, Account>): Promise<void> {
   const hash = await wallet.sendTransaction({ to: wallet.account.address, value: 0n });
   if ((await client.waitForTransactionReceipt({ hash, timeout: 60_000 })).status !== "success") throw new Error("self transaction failed");
+}
+
+/**
+ * Locks `amount` of `token` for `payee`. An ERC-20 is first approved for exactly `amount`, and
+ * `beforeLock` runs between the two with the approval's block time (null for HYPE). Run the whole
+ * call as one job of the wallet's transaction queue: an approval sets the allowance, so another
+ * approval landing in between would leave this lock short. Returns the lock's transaction hash.
+ */
+export async function approveAndLock(
+  client: PublicClient,
+  wallet: WalletClient<Transport, Chain, Account>,
+  lock: Address,
+  a: { payee: Address; token: Address; amount: bigint; point: Address; deadline: bigint; payeeSig: Hex },
+  beforeLock: (approvedAt: bigint | null) => void | Promise<void> = () => {},
+): Promise<Hex> {
+  const hype = a.token.toLowerCase() === HYPE;
+  let approvedAt: bigint | null = null;
+  if (!hype) {
+    const hash = await wallet.writeContract({ address: a.token, abi: erc20Abi, functionName: "approve", args: [lock, a.amount] });
+    const r = await client.waitForTransactionReceipt({ hash });
+    if (r.status !== "success") throw new Error(`approval ${hash} reverted`);
+    approvedAt = (await client.getBlock({ blockNumber: r.blockNumber })).timestamp;
+  }
+  await beforeLock(approvedAt);
+  return wallet.writeContract({
+    address: lock,
+    abi: LOCK_ABI,
+    functionName: "lock",
+    args: [a.payee, a.token, a.amount, a.point, a.deadline, a.payeeSig],
+    value: hype ? a.amount : 0n,
+  });
 }
 
 /** Seconds a head block may lag the local clock before a fresh one is asked for. */

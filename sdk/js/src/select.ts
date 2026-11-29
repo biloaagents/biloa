@@ -6,7 +6,7 @@ import type { Address } from "viem";
 import { safeFetchJson } from "./endpoint.js";
 import { type LpRecord, listLps, netOfFee, readRecord } from "./lock.js";
 import type { Direction, Quote } from "./swap.js";
-import { type Send, type TakerBase, lpTransport, quoteFrom, takeToCore, takeToElysium } from "./taker.js";
+import { NotTaken, type Send, type TakerBase, lpTransport, quoteFrom, takeToCore, takeToElysium } from "./taker.js";
 
 export interface Offer {
   lp: Address;
@@ -132,20 +132,41 @@ export async function findOffers(
   return { offers: rankOffers(offers, order.dir, now, recentSeconds), refused };
 }
 
-/** Swaps with the best LP in the registry. Only the chosen LP's quote is taken. */
+/**
+ * Swaps with the best LP in the registry that sets its funds aside for the swap. An LP that turns
+ * the swap down before the taker pays anything (busy, short of funds) is passed over for the next
+ * offer; once the taker has paid, the swap stays with that LP.
+ */
 export async function swapBest(
   cfg: TakerBase,
   order: SwapOrder,
   pick: PickOptions,
 ): Promise<{ result: string; lp: Address; amount: string; offers: number; refused: Refusal[] }> {
   const { offers, refused } = await findOffers(cfg, order, pick);
-  const best = offers[0];
-  if (!best) throw new Error(`no LP offered an acceptable quote (${refused.map((r) => `${r.lp}: ${r.why}`).join("; ") || "none listed"})`);
-  cfg.log(`chose LP ${best.lp} at ${best.quote.amount} (claimed ${best.record.claimed}, expired ${best.record.expired}) of ${offers.length} offers`);
-  const c = { ...cfg, send: best.send };
-  const result =
-    order.dir === "toCore"
-      ? await takeToCore(c, best.quote, { token: order.token, maxAmount: order.maxAmount })
-      : await takeToElysium(c, best.quote, { token: order.token, minNet: order.minNet });
-  return { result, lp: best.lp, amount: best.quote.amount, offers: offers.length, refused };
+  return takeBest(cfg, order, offers, refused);
+}
+
+/** Takes the first of the ranked `offers` that does not turn the swap down before the taker pays. */
+export async function takeBest(
+  cfg: TakerBase,
+  order: SwapOrder,
+  offers: Offer[],
+  refused: Refusal[] = [],
+): Promise<{ result: string; lp: Address; amount: string; offers: number; refused: Refusal[] }> {
+  for (const offer of offers) {
+    cfg.log(`chose LP ${offer.lp} at ${offer.quote.amount} (claimed ${offer.record.claimed}, expired ${offer.record.expired}) of ${offers.length} offers`);
+    const c = { ...cfg, send: offer.send };
+    try {
+      const result =
+        order.dir === "toCore"
+          ? await takeToCore(c, offer.quote, { token: order.token, maxAmount: order.maxAmount })
+          : await takeToElysium(c, offer.quote, { token: order.token, minNet: order.minNet });
+      return { result, lp: offer.lp, amount: offer.quote.amount, offers: offers.length, refused };
+    } catch (e) {
+      if (!(e instanceof NotTaken)) throw e;
+      refused.push({ lp: offer.lp, endpoint: offer.endpoint, why: e.message.slice(0, 200) });
+      cfg.log(`LP ${offer.lp} not taken: ${e.message.slice(0, 200)}`);
+    }
+  }
+  throw new Error(`no LP offered an acceptable quote (${refused.map((r) => `${r.lp}: ${r.why}`).join("; ") || "none listed"})`);
 }

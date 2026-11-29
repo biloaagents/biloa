@@ -7,8 +7,12 @@
 //      against its record, the taker refunds the lock and the LP takes its escrow back after τ
 //   B  toElysium where the taker stops before the pre-signature: it takes its escrow back after τ
 //   G  anyone locks for the LP without its signature and lets it expire: the record is unchanged
+//   E  the LP sets funds aside before a taker pays: a second swap its balances cannot also cover
+//      is refused before the taker pays anything, at /hold or /escrow and at the quote
 // While C runs, U is listed with the LP's endpoint: its entry must be refused, not chosen.
 // A runs after C with the LP stopped; B starts after D, and both wait out τ while the rest runs.
+// C-USDC and D-USDC run at the same time, in opposite directions. Every Elysium transaction of the
+// LP in this run must use no more gas than the LP sets aside for it.
 // Usage: node dist/run.js <the LP's public endpoint, as it must be listed> <the LP's pid>
 import { readFileSync } from "node:fs";
 import {
@@ -28,20 +32,24 @@ import {
   escrowReady,
   eventsInRange,
   field,
+  heldUsdc,
   finishToCore,
   finishToElysium,
   freshHead,
   info,
   isHex,
+  isNonce,
   isUint,
   listLps,
   lockId,
   lpTransport,
   newSecret,
+  NotTaken,
   openToElysium,
   pastDeadline,
   pointOf,
   quoteFrom,
+  readJournal,
   readLock,
   readRecord,
   reserveEscrow,
@@ -54,12 +62,15 @@ import {
   signInner,
   signTerms,
   swapBest,
+  takeToCore,
+  takeToElysium,
   termsDigest,
   termsSigner,
   withdrawable,
 } from "@biloa/sdk";
-import { type Address, BaseError, ContractFunctionRevertedError, type Hex, erc20Abi, formatEther, formatUnits, parseUnits } from "viem";
-import { privateKeyToAccount } from "viem/accounts";
+import { GAS } from "@biloa/lp/dist/src/engine.js";
+import { type Address, BaseError, ContractFunctionRevertedError, type Hex, decodeFunctionData, erc20Abi, formatEther, formatUnits, parseUnits } from "viem";
+import { generatePrivateKey, privateKeyToAccount } from "viem/accounts";
 import { DIR, ESCROW_FUNDS, TOKEN_FUNDS, USDC, assertGas, clients, fail, keyOf, readDeployment, say } from "./common.js";
 
 const NET = "Testnet" as const;
@@ -94,6 +105,22 @@ function lpProcess(raw: string | undefined): number {
   if (!cmd.some((a) => a.endsWith("lp/dist/src/main.js"))) fail(`process ${pid} is not the LP agent`);
   return pid;
 }
+
+/**
+ * The smallest amount in cents within [min, max] for which one swap fits in `have` and two do
+ * not: what the LP sets aside for `c` cents is at least `low(c)` and at most `high(c)`. Null when
+ * no amount does.
+ */
+function aboveHalf(have: bigint, low: (c: bigint) => bigint, high: (c: bigint) => bigint, min: bigint, max: bigint): bigint | null {
+  for (let c = min; c <= max; c++) {
+    if (2n * low(c) > have) return high(c) <= have ? c : null;
+  }
+  return null;
+}
+const dollars = (cents: bigint) => `${cents / 100n}.${(cents % 100n).toString().padStart(2, "0")}`;
+
+/** The refusal a call ended with, as its message. */
+const refusal = (p: Promise<unknown>) => p.then(() => "accepted", (e: Error) => `${e instanceof NotTaken ? "not taken: " : ""}${e.message}`);
 
 const sameRecord = (a: LpRecord, b: LpRecord) => a.claimed === b.claimed && a.expired === b.expired && a.lastExpiry === b.lastExpiry;
 const showRecord = (r: LpRecord) => `claimed ${r.claimed}, expired ${r.expired}, last expiry ${r.lastExpiry}`;
@@ -207,6 +234,7 @@ async function main() {
   // --- A: toCore where the LP signs the lock's terms and then stops. The LP is stopped from its
   // answer to /refund until the taker has refunded the expired lock; nothing else runs meanwhile. ---
   const aq = await quoteFrom(cfg, send, "toCore", HYPE, SWAP);
+  await send("/hold", { id: aq.id });
   reserveEscrow(cfg.journal, aq.id, aq.escrow!);
   await activateEscrow({ network: NET, funder: U, escrow: aq.escrow!, clock, log: (l) => say(`  ${l}`) });
   const aClaimNonce = clock.now();
@@ -288,12 +316,18 @@ async function main() {
   })();
   b.catch(() => undefined);
 
-  // --- C-USDC and D-USDC: the same swaps with Elysium's USDC (6 decimals, priced 1:1 less the spread) ---
+  // --- C-USDC and D-USDC: the same swaps with Elysium's USDC (6 decimals, priced 1:1 less the
+  // spread), both at once: the LP funds one from HyperCore and the other from Elysium ---
   const oneUsdc = 10n ** 6n;
-  await best("C-USDC", { dir: "toCore", token: USDC, usdc: SWAP, maxAmount: (oneUsdc * 105n) / 100n });
-  say("C_USDC_OK toCore: USDC locked on Elysium, 1 USDC received on HyperCore");
-  await best("D-USDC", { dir: "toElysium", token: USDC, usdc: SWAP, minNet: (oneUsdc * 97n) / 100n });
-  say("D_USDC_OK toElysium: 1 USDC escrowed on HyperCore, USDC claimed on Elysium");
+  await Promise.all([
+    best("C-USDC", { dir: "toCore", token: USDC, usdc: SWAP, maxAmount: (oneUsdc * 105n) / 100n }).then(() =>
+      say("C_USDC_OK toCore: USDC locked on Elysium, 1 USDC received on HyperCore"),
+    ),
+    best("D-USDC", { dir: "toElysium", token: USDC, usdc: SWAP, minNet: (oneUsdc * 97n) / 100n }).then(() =>
+      say("D_USDC_OK toElysium: 1 USDC escrowed on HyperCore, USDC claimed on Elysium"),
+    ),
+  ]);
+  say("BOTH_WAYS_OK C-USDC and D-USDC ran at the same time in opposite directions");
 
   await until(
     "the LP to settle C, D, C-USDC and D-USDC",
@@ -368,6 +402,87 @@ async function main() {
 
   say("WAITING for A and B to reach their refund windows");
   await Promise.all([a, b]);
+
+  // --- gas: every Elysium transaction of the LP in this run used no more than the LP sets aside ---
+  const end = await publicClient.getBlockNumber({ cacheTime: 0 });
+  const range = <T>(read: (fromBlock: bigint, toBlock: bigint) => Promise<T[]>) => eventsInRange(read, startBlock, end);
+  const hashes = new Set<Hex>();
+  for (const eventName of ["Locked", "Claimed", "Refunded"] as const) {
+    for (const l of await range((fromBlock, toBlock) => publicClient.getContractEvents({ address: d.lock, abi: LOCK_ABI, eventName, fromBlock, toBlock }))) hashes.add(l.transactionHash);
+  }
+  for (const l of await range((fromBlock, toBlock) =>
+    publicClient.getContractEvents({ address: USDC, abi: erc20Abi, eventName: "Approval", args: { owner: L.address, spender: d.lock }, fromBlock, toBlock }),
+  )) hashes.add(l.transactionHash);
+  const most: Record<string, bigint> = {};
+  for (const hash of hashes) {
+    const tx = await publicClient.getTransaction({ hash });
+    if (tx.from.toLowerCase() !== L.address.toLowerCase()) continue;
+    const r = await publicClient.getTransactionReceipt({ hash });
+    const abi = tx.to?.toLowerCase() === USDC.toLowerCase() ? erc20Abi : LOCK_ABI;
+    const kind = decodeFunctionData({ abi, data: tx.input }).functionName as string;
+    const limit = (GAS as Record<string, bigint>)[kind];
+    if (limit === undefined) fail(`the LP sent ${kind} (tx ${hash}), which it sets no gas aside for`);
+    if (r.gasUsed > limit) fail(`the LP's ${kind} used ${r.gasUsed} gas (tx ${hash}), more than the ${limit} it sets aside`);
+    most[kind] = most[kind] && most[kind] > r.gasUsed ? most[kind] : r.gasUsed;
+  }
+  for (const kind of ["lock", "claim", "approve"]) if (!most[kind]) fail(`no ${kind} by the LP found in this run`);
+  say(`GAS_OK the LP's most gas per transaction: ${Object.entries(most).map(([k, v]) => `${k} ${v} (sets aside ${(GAS as Record<string, bigint>)[k]})`).join(", ")}`);
+
+  // --- E: the LP sets funds aside before a taker pays, and refuses what its balances cannot cover.
+  // A new taker that holds nothing asks: none of this pays, and U's walk-aways (A each run) stay
+  // out of the LP's per-taker limit. ---
+  const lpCfg = JSON.parse(readFileSync(`${DIR}/lp.json`, "utf8")) as { minUsdc: string; maxUsdc: string; spreadBps: number };
+  const cents = (v: string) => parseUnits(v, 2);
+  const [minC, maxC, spread] = [cents(lpCfg.minUsdc), cents(lpCfg.maxUsdc), BigInt(lpCfg.spreadBps)];
+  const eKey = generatePrivateKey();
+  const cfgE: TakerConfig = { ...cfg, coreKey: eKey, elysium: clients(eKey).wallet };
+  const signing = (id: string) => readJournal(cfg.journal).find((r) => r.id === id)?.dir === "signing";
+
+  // E1, toCore: one hold takes more than half of the LP's HyperCore USDC; a second is refused at
+  // /hold, before the taker activates its escrow, and a new quote is refused outright.
+  const coreHave = units(await withdrawable(NET, L.address));
+  const e1 = aboveHalf(coreHave, (c) => c * 10n ** 6n, (c) => c * 10n ** 6n, minC, maxC);
+  if (e1 === null) fail(`E1: no swap between ${lpCfg.minUsdc} and ${lpCfg.maxUsdc} USDC takes more than half of L's ${formatUnits(coreHave, 8)} USDC on HyperCore`);
+  const [h1, h2] = await Promise.all([quoteFrom(cfgE, send, "toCore", HYPE, dollars(e1)), quoteFrom(cfgE, send, "toCore", HYPE, dollars(e1))]);
+  const h1PayBy = field<number>(await send("/hold", { id: h1.id }), "payBy", isNonce);
+  const second = await refusal(takeToCore(cfgE, h2, { token: HYPE, maxAmount: BigInt(h2.amount) }));
+  if (second !== "not taken: LP refused: LP lacks USDC on HyperCore") fail(`E1: a second hold was not refused for the LP's USDC: ${second}`);
+  if ((await heldUsdc(NET, h2.escrow!)) !== 0n || readJournal(cfg.journal).some((r) => r.id === h2.id)) fail("E1: the taker went on with a swap the LP refused");
+  if (clock.now() >= h1PayBy) fail("E1: the first hold lapsed before the quote check");
+  const e1Quote = await refusal(quoteFrom(cfgE, send, "toCore", HYPE, dollars(e1)));
+  if (e1Quote !== "LP refused: LP lacks USDC on HyperCore") fail(`E1: a quote the LP cannot fund was not refused: ${e1Quote}`);
+  say(`HOLD_OK toCore: with ${dollars(e1)} of L's ${formatUnits(coreHave, 8)} USDC held, a second swap was refused at /hold and at the quote; the taker paid nothing`);
+
+  // E2, toElysium in HYPE: one escrow waiting for its funding takes more than half of the LP's
+  // HYPE; a second is refused at /escrow, before the taker funds its escrow. E1's hold may still be
+  // on, on another balance; with it the address holds three swaps, within the LP's cap.
+  const hypeHave = await hype(L.address);
+  const mid = units(((await info(NET, { type: "allMids" })) as Record<string, string>).HYPE!);
+  // HYPE the LP locks for `c` cents at the mid less the spread, give or take 5% for the price
+  // moving before the quote and for gas.
+  const hypeFor = (c: bigint) => (((c * 10n ** 6n * 10n ** 18n) / mid) * (10_000n - spread)) / 10_000n;
+  const e2 = aboveHalf(hypeHave, (c) => (hypeFor(c) * 95n) / 100n, (c) => (hypeFor(c) * 105n) / 100n, minC, maxC);
+  if (e2 === null) fail(`E2: no swap between ${lpCfg.minUsdc} and ${lpCfg.maxUsdc} USDC takes more than half of L's ${formatEther(hypeHave)} HYPE`);
+  const [w1, w2] = await Promise.all([quoteFrom(cfgE, send, "toElysium", HYPE, dollars(e2)), quoteFrom(cfgE, send, "toElysium", HYPE, dollars(e2))]);
+  // The first escrow is only announced, never funded.
+  const w1Escrow = privateKeyToAccount(generatePrivateKey()).address;
+  const w1PayBy = field<number>(await send("/escrow", { id: w1.id, escrow: w1Escrow, point: pointOf(newSecret()) }), "payBy", isNonce);
+  const w2Out = await refusal(takeToElysium(cfgE, w2, { token: HYPE, minNet: 0n }));
+  if (w2Out !== "not taken: LP refused: LP lacks HYPE on Elysium") fail(`E2: a second escrow was not refused for the LP's HYPE: ${w2Out}`);
+  if (!signing(w2.id)) fail("E2: the taker went on with a swap the LP refused");
+  if (clock.now() >= w1PayBy) fail("E2: the first escrow's funds lapsed before the quote check");
+  const e2Quote = await refusal(quoteFrom(cfgE, send, "toElysium", HYPE, dollars(e2)));
+  if (e2Quote !== "LP refused: LP lacks HYPE on Elysium") fail(`E2: a quote the LP cannot fund was not refused: ${e2Quote}`);
+  say(`ESCROW_HOLD_OK toElysium: with ${dollars(e2)} USDC of HYPE set aside of L's ${formatEther(hypeHave)} HYPE, a second swap was refused at /escrow and at the quote; the taker paid nothing`);
+
+  // E3, toElysium in USDC: a quote for more than the LP's Elysium USDC is refused outright.
+  const usdcHave = await usdcOf(L.address);
+  const usdcFor = (c: bigint) => (c * 10n ** 4n * (10_000n - spread)) / 10_000n;
+  if (usdcFor(maxC) <= usdcHave) fail(`E3: L holds ${formatUnits(usdcHave, 6)} USDC on Elysium, more than the LP's largest swap`);
+  const e3Quote = await refusal(quoteFrom(cfgE, send, "toElysium", USDC, dollars(maxC)));
+  if (e3Quote !== "LP refused: LP lacks USDC on Elysium") fail(`E3: a quote above the LP's USDC was not refused: ${e3Quote}`);
+  say(`QUOTE_FUNDS_OK a ${dollars(maxC)} USDC quote was refused: L holds ${formatUnits(usdcHave, 6)} USDC on Elysium`);
+
   say(`BALANCES L ${await withdrawable(NET, L.address)} U ${await withdrawable(NET, U.address)} USDC on HyperCore`);
   say("BILOA_E2E_OK");
 }

@@ -8,10 +8,13 @@ import {
   Clock,
   info,
   iocOrder,
+  isStandard,
   multiSigSigners,
   sendUsdc,
+  setStandardMode,
   signInner,
   signOrder,
+  signSetAbstraction,
   signSpotSend,
   signUsdClassTransfer,
   signUsdSend,
@@ -97,6 +100,15 @@ async function spotBalance(user: Address, coin: string): Promise<string> {
   };
   const b = s.balances.find((x) => x.coin === coin);
   return b ? formatUnits(units(b.total) - units(b.hold), 8) : "0";
+}
+
+/** Puts the LP's account in standard mode, where its usdSend pays from perp (the LP agent requires it). */
+async function ensureStandard(account: PrivateKeyAccount, name: string, clock: Clock) {
+  if (await isStandard(NET, account.address)) return;
+  const mode = setStandardMode(NET, account.address, clock.now());
+  await submit(NET, mode, mode.nonce, await signSetAbstraction(account, mode));
+  await until(`${name} standard mode`, () => isStandard(NET, account.address), 60_000);
+  say(`STANDARD_OK ${name} keeps perp and spot apart`);
 }
 
 /** Moves spot USDC to perp until `account` holds `need` on perp. */
@@ -256,6 +268,8 @@ async function fundHype() {
     await until("the stage 1 sweep", async () => units(await withdrawable(NET, M.address)) === 0n, 120_000);
     say(`SWEEP_OK ${sweep.amount} USDC from stage 1 escrow ${M.address} to L`);
   }
+
+  await ensureStandard(L, "L", clock);
 
   // --- USDC on perp for the escrows of the run; L tops U up when U's own spot is not enough ---
   const uShort = units(ESCROW_FUNDS.U) - units(await withdrawable(NET, U.address)) - units(await spotUsdc(NET, U.address));

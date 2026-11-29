@@ -13,6 +13,8 @@ import {
   createTestClient,
   createWalletClient,
   defineChain,
+  encodeAbiParameters,
+  erc20Abi,
   http,
   keccak256,
   parseEther,
@@ -25,6 +27,7 @@ import {
   LockState,
   REGISTRY_ABI,
   addressOf,
+  approveAndLock,
   claimSafely,
   listLps,
   lockId,
@@ -281,4 +284,54 @@ test("only signed locks left to expire count against the payee", async () => {
   }
   const after = await readRecord(pub, lock, payeeAccount.address);
   assert.deepEqual(after, { claimed: before.claimed, expired: before.expired + 1n, lastExpiry: signed.deadline });
+});
+
+/** Sets `to`'s USDC balance on the fork, finding the token's balance slot by trying each one. */
+async function giveUsdc(to: Address, amount: bigint) {
+  // OpenZeppelin ERC20's namespaced storage (ERC-7201), then the plain slots.
+  const slots = [0x52c63247e1f47db19d5ce0460030c497f067ca4cebf71ba98eeadabe20bace00n, ...Array.from({ length: 256 }, (_, i) => BigInt(i))];
+  for (const slot of slots) {
+    const at = keccak256(encodeAbiParameters([{ type: "address" }, { type: "uint256" }], [to, slot]));
+    const old = (await pub.getStorageAt({ address: USDC, slot: at })) ?? toHex(0n, { size: 32 });
+    await testClient.setStorageAt({ address: USDC, index: at, value: toHex(amount, { size: 32 }) });
+    if ((await pub.readContract({ address: USDC, abi: erc20Abi, functionName: "balanceOf", args: [to] })) === amount) return;
+    await testClient.setStorageAt({ address: USDC, index: at, value: old });
+  }
+  throw new Error("USDC balance slot not found");
+}
+
+test("two USDC locks of one wallet at once: each approval is followed by its own lock", async () => {
+  await giveUsdc(payerAccount.address, 10_000_000n);
+  const head = await pub.getBlock();
+  const order = (amount: bigint) => ({ payee: payeeAccount.address, token: USDC as Address, amount, point: addressOf(pointOf(newSecret())), deadline: head.timestamp + 600n, payeeSig: "0x" as Hex });
+  const mined = async (hash: Hex) => (await pub.waitForTransactionReceipt({ hash })).status;
+
+  // Without the queue job: the second approval replaces the first, so the larger lock is short.
+  const [a, b] = [order(3_000_000n), order(1_000_000n)];
+  assert.equal(await mined(await payer.writeContract({ address: USDC, abi: erc20Abi, functionName: "approve", args: [lock, a.amount] })), "success");
+  assert.equal(await mined(await payer.writeContract({ address: USDC, abi: erc20Abi, functionName: "approve", args: [lock, b.amount] })), "success");
+  assert.equal(await pub.readContract({ address: USDC, abi: erc20Abi, functionName: "allowance", args: [payerAccount.address, lock] }), b.amount);
+  const short = await pub
+    .simulateContract({ account: payerAccount, address: lock, abi: LOCK_ABI, functionName: "lock", args: [a.payee, a.token, a.amount, a.point, a.deadline, a.payeeSig] })
+    .then(() => "accepted", (e: Error) => e.message);
+  // BiloaLock turns any refusal of the token's transferFrom into TransferFailed.
+  assert.match(short, /TransferFailed/);
+
+  // As one job each in the wallet's queue, both land in full.
+  let queue: Promise<unknown> = Promise.resolve();
+  const serial = (fn: () => Promise<Hex>) => {
+    const run = queue.then(fn, fn).then(mined);
+    queue = run.catch(() => undefined);
+    return run;
+  };
+  const [c, d] = [order(3_000_000n), order(1_000_000n)];
+  const seen: (bigint | null)[] = [];
+  const done = await Promise.all([c, d].map((o) => serial(() => approveAndLock(pub, payer, lock, o, (at) => void seen.push(at)))));
+  assert.deepEqual(done, ["success", "success"]);
+  assert.ok(seen.every((t) => t !== null && t >= head.timestamp));
+  for (const o of [c, d]) {
+    const l = await readLock(pub, lock, lockId(payerAccount.address, o.payee, o.token, o.amount, o.point, o.deadline));
+    assert.equal(l.state, LockState.Locked);
+    assert.equal(l.amount, o.amount);
+  }
 });

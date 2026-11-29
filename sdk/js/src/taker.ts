@@ -25,6 +25,7 @@ import {
   LOCK_ABI,
   LockState,
   MIN_CLAIM_WINDOW,
+  approveAndLock,
   claimSafely,
   freshHead,
   headIsStale,
@@ -76,14 +77,23 @@ export function lpTransport(
  * answer was lost on the way (a proxy cuts long requests) or the LP is still busy with it. Any
  * other LP refusal ends it.
  */
-export async function sendAgainOnLoss(send: Send, path: string, body: unknown, log: Log, withinMs = 5 * 60_000, pauseMs = 5_000): Promise<unknown> {
+export async function sendAgainOnLoss(
+  send: Send,
+  path: string,
+  body: unknown,
+  log: Log,
+  withinMs = 5 * 60_000,
+  pauseMs = 5_000,
+  /** Other refusals worth asking again, such as a full LP while its deadline for this swap lasts. */
+  retry: (msg: string) => boolean = () => false,
+): Promise<unknown> {
   const end = Date.now() + withinMs;
   for (;;) {
     try {
       return await send(path, body);
     } catch (e) {
       const msg = String((e as Error).message ?? e);
-      const again = !msg.startsWith("LP refused:") || msg === "LP refused: swap is busy";
+      const again = !msg.startsWith("LP refused:") || msg === "LP refused: swap is busy" || retry(msg);
       if (!again || Date.now() > end) throw e;
       log(`${path} sent again after: ${msg.slice(0, 120)}`);
       await sleep(pauseMs);
@@ -141,8 +151,9 @@ export interface ToElysiumRecord {
   refundNonce: number;
   lpCore: Address;
   refundSigs: [Signature, Signature];
-  /** Nonce the LP picked for its claim. */
+  /** Nonce the LP picked for its claim, and its deadline for the pre-signature. */
   claimNonce: number;
+  presigBy?: number;
   token: Address;
   minNet: string;
   fromBlock: string;
@@ -219,8 +230,34 @@ const poke = (cfg: TakerConfig) => () =>
     (await headIsStale(cfg.publicClient)) ? cfg.elysium.sendTransaction({ to: cfg.elysium.account.address, value: 0n }) : null,
   );
 
-/** A quote must have this long left before the taker pays the escrow's activation. */
+/** A quote must have this long left when it is held. */
 const MIN_QUOTE_LIFE_MS = 30_000;
+/**
+ * Before the taker pays, the LP must leave it this long to pay (activation and escrow funding took
+ * a few seconds on testnet) and this long until its deadline for the swap's next step.
+ */
+const MIN_PAY_MS = 15_000;
+const MIN_DEADLINE_MS = 60_000;
+/** Refusals that a full or short LP gives while other swaps' funds are set aside; they pass. */
+const transient = (msg: string) => /^LP refused: (LP is busy|LP lacks )/.test(msg);
+
+/** A swap given up before the taker paid or signed anything that moves its funds; another LP can be tried. */
+export class NotTaken extends Error {}
+
+/** Runs the steps before the taker pays; any failure there is a NotTaken. */
+async function beforePaying<T>(fn: () => Promise<T>): Promise<T> {
+  try {
+    return await fn();
+  } catch (e) {
+    throw e instanceof NotTaken ? e : new NotTaken(String((e as Error).message ?? e));
+  }
+}
+
+/** What the LP holds on Elysium of `token`. */
+const elysiumBalance = (cfg: TakerBase, token: Address, owner: Address) =>
+  token.toLowerCase() === HYPE
+    ? cfg.publicClient.getBalance({ address: owner })
+    : cfg.publicClient.readContract({ address: token, abi: erc20Abi, functionName: "balanceOf", args: [owner] });
 
 function readQuote(raw: unknown, req: QuoteRequest, now: number, limits: typeof LIMITS): Quote {
   const lp = field<Quote["lp"]>(raw, "lp", (v) => !!v && typeof v === "object");
@@ -288,14 +325,24 @@ export async function swapToCore(cfg: TakerConfig, o: { token: Address; usdc: st
 /** Takes a toCore quote from the LP behind cfg.send. */
 export async function takeToCore(cfg: TakerConfig, q: Quote, o: { token: Address; maxAmount: bigint }): Promise<string> {
   const core = privateKeyToAccount(cfg.coreKey);
-  if (q.dir !== "toCore" || q.token.toLowerCase() !== o.token.toLowerCase()) throw new Error("quote is for another swap");
   const amount = BigInt(q.amount);
-  if (amount > o.maxAmount) throw new Error(`quote asks ${amount}, more than ${o.maxAmount}`);
   const escrow = q.escrow!;
-  if (escrow.toLowerCase() === core.address.toLowerCase()) throw new Error("bad escrow");
-  if (await multiSigSigners(cfg.network, escrow)) throw new Error("the quoted escrow already exists");
-  if (q.expiresAt - cfg.clock.now() < MIN_QUOTE_LIFE_MS) throw new Error("quote expires too soon to take");
-  reserveEscrow(cfg.journal, q.id, escrow);
+  let fundBy = 0;
+  await beforePaying(async () => {
+    if (q.dir !== "toCore" || q.token.toLowerCase() !== o.token.toLowerCase()) throw new Error("quote is for another swap");
+    if (amount > o.maxAmount) throw new Error(`quote asks ${amount}, more than ${o.maxAmount}`);
+    if (escrow.toLowerCase() === core.address.toLowerCase()) throw new Error("bad escrow");
+    if (await multiSigSigners(cfg.network, escrow)) throw new Error("the quoted escrow already exists");
+    if (q.expiresAt - cfg.clock.now() < MIN_QUOTE_LIFE_MS) throw new Error("quote expires too soon to take");
+    // The LP sets its USDC aside for this swap before the taker pays the escrow's activation.
+    const held = await cfg.send("/hold", { id: q.id });
+    const now = cfg.clock.now();
+    if (field<number>(held, "payBy", isNonce) - now < MIN_PAY_MS) throw new Error("hold ends too soon to take");
+    fundBy = field<number>(held, "fundBy", isNonce);
+    if (fundBy - now < MIN_DEADLINE_MS) throw new Error("LP's funding deadline is too soon");
+    if (units(await withdrawable(cfg.network, q.lp.core)) < units(q.usdc)) throw new Error("LP lacks USDC on HyperCore");
+    reserveEscrow(cfg.journal, q.id, escrow);
+  });
   // The taker pays the escrow's new-account fee; the LP funds only an activated escrow.
   await activateEscrow({ network: cfg.network, funder: core, escrow, clock: cfg.clock, log: cfg.log });
 
@@ -304,7 +351,8 @@ export async function takeToCore(cfg: TakerConfig, q: Quote, o: { token: Address
   const refund = sendUsdc(cfg.network, q.lp.core, q.usdc, q.refundNonce);
   const claimNonce = cfg.clock.now();
   const body = { id: q.id, signature: await signInner(core, refund, escrow, q.lp.core), claimNonce };
-  const res = await sendAgainOnLoss(cfg.send, "/refund", body, cfg.log);
+  // A busy or short LP is asked again until its funding deadline: other holds lapse within seconds.
+  const res = await sendAgainOnLoss(cfg.send, "/refund", body, cfg.log, 5 * 60_000, 5_000, (m) => transient(m) && cfg.clock.now() < fundBy);
   const presig = field<Hex>(res, "presig", isHex(162));
   // The LP signs the lock's terms, so the lock counts toward its record in BiloaLock.
   const deadline = BigInt(field<string>(res, "deadline", isUint));
@@ -326,11 +374,6 @@ export async function takeToCore(cfg: TakerConfig, q: Quote, o: { token: Address
   if (head.timestamp + MIN_CLAIM_WINDOW + 60n > deadline) throw new Error("too late to lock safely");
   if (deadline > head.timestamp + BigInt(q.timing.lockSeconds) + 60n) throw new Error("LP deadline is later than quoted");
   if (lockEndsMs(head.timestamp, cfg.clock, deadline) + q.timing.claimWindowMs > q.refundNonce - DAY_MS) throw new Error("too late to lock safely");
-  if (o.token !== HYPE) {
-    await serialTx(cfg, () => cfg.elysium.writeContract({ address: o.token, abi: erc20Abi, functionName: "approve", args: [cfg.lock, amount] }));
-    // The approval took a block; the lock must still land inside the claim window.
-    if ((await freshHead(cfg.publicClient, poke(cfg))).timestamp + MIN_CLAIM_WINDOW + 15n > deadline) throw new Error("too late to lock safely");
-  }
   const rec: ToCoreRecord = {
     dir: "toCore",
     id: q.id,
@@ -345,19 +388,20 @@ export async function takeToCore(cfg: TakerConfig, q: Quote, o: { token: Address
     deadline: deadline.toString(),
     fromBlock: head.number.toString(),
   };
-  saveRecord(cfg.journal, rec);
+  let sending = false;
   try {
+    // Approval and lock are one job of the queue, so no other swap's approval lands in between.
     await serialTx(cfg, () =>
-      cfg.elysium.writeContract({
-        address: cfg.lock,
-        abi: LOCK_ABI,
-        functionName: "lock",
-        args: [q.lp.elysium, o.token, amount, point, deadline, lockSig],
-        value: o.token === HYPE ? amount : 0n,
+      approveAndLock(cfg.publicClient, cfg.elysium, cfg.lock, { payee: q.lp.elysium, token: o.token, amount, point, deadline, payeeSig: lockSig }, (approvedAt) => {
+        // The approval took a block; the lock must still land inside the claim window.
+        if (approvedAt !== null && approvedAt + MIN_CLAIM_WINDOW + 15n > deadline) throw new Error("too late to lock safely");
+        saveRecord(cfg.journal, rec);
+        sending = true;
       }),
     );
     cfg.log(`locked ${amount} for ${q.lp.elysium} until ${deadline} (lock ${rec.lockId})`);
   } catch (e) {
+    if (!sending) throw e;
     // The lock may still have landed; the lock's state decides what happens next.
     cfg.log(`lock transaction: ${String(e).slice(0, 200)}`);
   }
@@ -447,8 +491,8 @@ export async function swapToElysium(cfg: TakerConfig, o: { token: Address; usdc:
 
 /** Takes a toElysium quote from the LP behind cfg.send. */
 export async function takeToElysium(cfg: TakerConfig, q: Quote, o: { token: Address; minNet: bigint }): Promise<string> {
-  if (q.dir !== "toElysium" || q.token.toLowerCase() !== o.token.toLowerCase()) throw new Error("quote is for another swap");
-  if (netOfFee(BigInt(q.amount)) < o.minNet) throw new Error("quote pays less than the minimum");
+  if (q.dir !== "toElysium" || q.token.toLowerCase() !== o.token.toLowerCase()) throw new NotTaken("quote is for another swap");
+  if (netOfFee(BigInt(q.amount)) < o.minNet) throw new NotTaken("quote pays less than the minimum");
   const rec = await openToElysium(cfg, q, o.token, o.minNet);
   if (rec.stage !== "funded") return finishToElysium(cfg, rec);
 
@@ -457,7 +501,9 @@ export async function takeToElysium(cfg: TakerConfig, q: Quote, o: { token: Addr
   const claim = sendUsdc(cfg.network, q.lp.core, q.usdc, claimNonce);
   const pre = presign(cfg.coreKey, pointOf(rec.secret), innerDigest(claim, rec.escrow, q.lp.core));
   try {
-    const locked = await sendAgainOnLoss(cfg.send, "/presig", { id: q.id, presig: pre }, cfg.log);
+    // A busy or short LP is asked again until its pre-signature deadline.
+    const by = rec.presigBy ?? 0;
+    const locked = await sendAgainOnLoss(cfg.send, "/presig", { id: q.id, presig: pre }, cfg.log, 5 * 60_000, 5_000, (m) => transient(m) && cfg.clock.now() < by);
     const deadline = field<string>(locked, "deadline", isUint);
     const id = lockId(q.lp.elysium, cfg.elysium.account.address, o.token, BigInt(q.amount), addressOf(pointOf(rec.secret)), BigInt(deadline));
     saveRecord(cfg.journal, Object.assign(rec, { stage: "presigned", lockId: id, deadline }));
@@ -481,15 +527,24 @@ export async function openToElysium(
   const core = privateKeyToAccount(cfg.coreKey);
   const escrowKey = generatePrivateKey();
   const escrow = privateKeyToAccount(escrowKey).address;
-  reserveEscrow(cfg.journal, q.id, escrow);
   const secret = newSecret();
-  const res = await cfg.send("/escrow", { id: q.id, escrow, point: pointOf(secret) });
-  const lpSig = field<Signature>(res, "refundSignature", isSig);
-  const claimNonce = field<number>(res, "claimNonce", isNonce);
   const refund = sendUsdc(cfg.network, core.address, q.usdc, q.refundNonce);
-  const digest = innerDigest(refund, escrow, core.address);
-  const signer = await recoverAddress({ hash: digest, signature: serializeSignature({ r: lpSig.r, s: lpSig.s, v: BigInt(lpSig.v) }) });
-  if (signer.toLowerCase() !== q.lp.core.toLowerCase()) throw new Error("LP refund signature does not verify");
+  // The LP sets its tokens aside for this swap in /escrow, before the taker funds the escrow.
+  const { lpSig, claimNonce, presigBy } = await beforePaying(async () => {
+    reserveEscrow(cfg.journal, q.id, escrow);
+    const res = await cfg.send("/escrow", { id: q.id, escrow, point: pointOf(secret) });
+    const lpSig = field<Signature>(res, "refundSignature", isSig);
+    const claimNonce = field<number>(res, "claimNonce", isNonce);
+    const now = cfg.clock.now();
+    if (field<number>(res, "payBy", isNonce) - now < MIN_PAY_MS) throw new Error("escrow window ends too soon to fund");
+    const presigBy = field<number>(res, "presigBy", isNonce);
+    if (presigBy - now < MIN_DEADLINE_MS) throw new Error("LP's pre-signature deadline is too soon");
+    const digest = innerDigest(refund, escrow, core.address);
+    const signer = await recoverAddress({ hash: digest, signature: serializeSignature({ r: lpSig.r, s: lpSig.s, v: BigInt(lpSig.v) }) });
+    if (signer.toLowerCase() !== q.lp.core.toLowerCase()) throw new Error("LP refund signature does not verify");
+    if ((await elysiumBalance(cfg, token, q.lp.elysium)) < BigInt(q.amount)) throw new Error("LP lacks the token on Elysium");
+    return { lpSig, claimNonce, presigBy };
+  });
   const rec = {
     dir: "toElysium" as const,
     id: q.id,
@@ -505,6 +560,7 @@ export async function openToElysium(
     minNet: minNet.toString(),
     fromBlock: (await cfg.publicClient.getBlockNumber({ cacheTime: 0 })).toString(),
     claimNonce,
+    presigBy,
   };
   saveRecord(cfg.journal, rec);
   try {

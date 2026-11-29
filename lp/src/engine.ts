@@ -1,6 +1,9 @@
 // LP agent: quotes swaps and settles them. State is saved (and synced) after every change, the
 // toCore secrets included: the LP signs each toCore lock's terms, so a secret lost in a restart
 // would leave a signed lock it cannot claim, and that counts against its record.
+// Before a taker pays anything (the toCore escrow's activation, or the toElysium escrow), the LP
+// sets aside what the swap will take from it (/hold or /escrow) and checks its live balances
+// cover every swap it has set funds aside for, gas on Elysium included.
 import { createHash, randomBytes } from "node:crypto";
 import { dirname } from "node:path";
 import { closeSync, existsSync, fsyncSync, openSync, readFileSync, renameSync, writeSync } from "node:fs";
@@ -12,6 +15,7 @@ import {
   LOCK_ABI,
   LockState,
   type Log,
+  MIN_CLAIM_WINDOW,
   ACTIVATION_DUST,
   type Network,
   type Quote,
@@ -28,6 +32,7 @@ import {
   field,
   freshHead,
   headIsStale,
+  approveAndLock,
   heldUsdc,
   info,
   innerDigest,
@@ -37,6 +42,7 @@ import {
   isNonce,
   isRefusal,
   isSig,
+  isStandard,
   lockDeadline,
   lockId,
   multiSigSigners,
@@ -95,12 +101,14 @@ export interface LpConfig {
 }
 
 /**
- * toCore: quoted, opening (funding the escrow), escrowed (pre-signature given), claimed (paid on
- * Elysium; the escrow is the taker's), refunding. toElysium: quoted, escrowed (refund signed),
- * locked (HYPE/USDC locked for the taker), settling (taking the escrow).
+ * toCore: quoted, held (funds set aside), opening (funding the escrow), escrowed (pre-signature
+ * given), claimed (paid on Elysium; the escrow is the taker's), refunding. toElysium: quoted,
+ * escrowed (refund signed, funds set aside), locked (HYPE/USDC locked for the taker), settling
+ * (taking the escrow).
  */
 type Stage =
   | "quoted"
+  | "held"
   | "opening"
   | "escrowed"
   | "claimed"
@@ -130,8 +138,15 @@ interface Swap {
   escrowKey?: Hex;
   /** toCore: the secret behind the point, dropped once claimed or no longer safe to reveal. */
   secret?: Hex;
-  /** toElysium: when the LP signed the escrow's refund, and a hash of who asked. */
+  /** toElysium: when the LP signed the escrow's refund. */
   escrowedAt?: number;
+  /** toCore: when the hold was granted. */
+  heldAt?: number;
+  /** The taker's payment was seen (the toCore escrow activated, the toElysium escrow funded). */
+  paid?: boolean;
+  /** Refunds of the LP's own lock tried. */
+  refundTries?: number;
+  /** Who set the swap's funds aside (/hold or /escrow): a hash of the caller's address. */
   client?: string;
   /** toCore: the taker's signature on the LP's refund. */
   refundSig?: Signature;
@@ -152,7 +167,7 @@ interface Swap {
   note?: string;
 }
 
-const OPEN: Stage[] = ["quoted", "opening", "escrowed", "claimed", "locked", "settling", "refunding"];
+const OPEN: Stage[] = ["quoted", "held", "opening", "escrowed", "claimed", "locked", "settling", "refunding"];
 /** Claims are never sent with less than this left before a lock's deadline. */
 const MARGIN = 30n;
 /**
@@ -164,20 +179,72 @@ const FUTURE_NONCE_BUDGET = 80;
 const PROBES = 4;
 /** Future nonces one refund attempt can use: every probe plus three submissions. */
 const PER_ATTEMPT = PROBES + 3;
-/** How long a quote can be taken; a toCore taker pays the escrow's activation before taking it. */
+/** How long a quote can be taken (a toCore quote held). */
 const QUOTE_LIFE_MS = 60_000;
 /**
- * toElysium swaps waiting for the taker's pre-signature: the LP has only signed a refund, which
- * costs the taker nothing, so they hold no room and are capped apart, at once and per client.
+ * Funds set aside cost the caller nothing until the taker pays (activates the toCore escrow, or
+ * funds the toElysium one), so unpaid they stay aside only this long. Activating or funding an
+ * escrow took 4 to 5 seconds on testnet (29 Nov 2026). Once the LP sees the payment, the funds
+ * stay aside until the swap's deadline (fundBy, presigBy). A /refund or /presig that comes after
+ * its funds lapsed is still taken when the LP can set them aside again then.
  */
-const MAX_WAITING = 16;
-const WAITING_PER_CLIENT = 2;
+const PAY_WINDOW_MS = 30_000;
+/** One address may have funds set aside for this many swaps at once. */
+const HOLDS_PER_CLIENT = 4;
 /** A pre-signature not sent this long after /escrow is no longer taken; the taker's refund still holds. */
 const WAITING_MS = 5 * 60_000;
+/** A toCore escrow is funded only with this much time left before its lock must be sent. */
+const FUND_MARGIN_MS = 2 * 60_000;
+/**
+ * A lock is sent only with this much time to spare beyond the claim window: more than the taker's
+ * own check may differ by (its RPC head may lag 15 s).
+ */
+const LOCK_MARGIN_MS = 30_000;
+/** Holds left to lapse unpaid this many times in STRIKE_MS keep an address from holding more. */
+const STRIKES = 3;
+const STRIKE_MS = 10 * 60_000;
 /** Untaken quotes held at once; they hold no funds and do not count toward maxOpen. */
 const MAX_QUOTED = 64;
 /** Refunded toCore swaps one taker may cause per day. */
 const WALKAWAYS_PER_TAKER = 3;
+/**
+ * Gas each Elysium transaction of the LP may use: about 1.5 times the most seen on Elysium
+ * testnet (29 Nov 2026: lock 195,527, claim 95,811, approve 56,368, refund 47,944, a transaction
+ * of nothing 21,012). The testnet run checks the LP's locks, claims and approvals against these.
+ */
+export const GAS = { lock: 300_000n, claim: 150_000n, approve: 90_000n, refund: 75_000n, poke: 35_000n };
+
+/** What a swap may still take from the LP: USDC on HyperCore (8 decimals), HYPE and USDC on Elysium, gas. */
+export interface Need {
+  core: bigint;
+  hype: bigint;
+  usdc: bigint;
+  gas: bigint;
+}
+const NONE: Need = { core: 0n, hype: 0n, usdc: 0n, gas: 0n };
+
+/**
+ * Why balances `have` cannot cover `sum` with gas at `feeCap` wei, or null. Only the balances
+ * `uses` draws on are judged (gas is HYPE), so a swap is never turned away over another balance.
+ */
+export function lacking(sum: Need, have: { core: bigint; hype: bigint; usdc: bigint }, feeCap: bigint, uses: Need = sum): string | null {
+  const gas = sum.gas * feeCap;
+  if (uses.core > 0n && have.core < sum.core) return "LP lacks USDC on HyperCore";
+  if (uses.gas > 0n || uses.hype > 0n) {
+    if (have.hype < gas) return "LP lacks HYPE for gas on Elysium";
+    if (have.hype < gas + sum.hype) return "LP lacks HYPE on Elysium";
+  }
+  if (uses.usdc > 0n && have.usdc < sum.usdc) return "LP lacks USDC on Elysium";
+  return null;
+}
+
+/** All a swap takes from the LP once it is taken: toCore its escrow's USDC and the claim; toElysium the lock and its refund. */
+export function setAside(dir: Direction, token: Address, usdc: string, amount: bigint): Need {
+  // Each path may send two transactions of nothing for a fresh block on an idle chain.
+  if (dir === "toCore") return { ...NONE, core: parseUnits(usdc, 8), gas: GAS.claim + 2n * GAS.poke };
+  const hype = token === HYPE;
+  return { ...NONE, hype: hype ? amount : 0n, usdc: hype ? 0n : amount, gas: (hype ? 0n : GAS.approve) + GAS.lock + GAS.refund + 2n * GAS.poke };
+}
 
 export class LpEngine {
   private swaps = new Map<string, Swap>();
@@ -185,8 +252,11 @@ export class LpEngine {
   private chainId = 0;
   /** Swaps being taken right now (quote taken, or pre-signature being locked), each counted once. */
   private taking = new Set<string>();
-  /** /escrow calls in progress and the client each came from, counted by the waiting caps. */
-  private escrowing = new Map<string, string>();
+  /** /hold and /escrow calls in progress and the client each came from: their funds count as set aside. */
+  private asking = new Map<string, string>();
+  /** Times each address let a reservation lapse unpaid, and the swaps already counted. */
+  private strikes = new Map<string, number[]>();
+  private struck = new Set<string>();
   private caps: { hype: bigint; usdc: bigint } = { hype: 0n, usdc: 0n };
   private sending: Promise<unknown> = Promise.resolve();
   readonly core;
@@ -205,6 +275,12 @@ export class LpEngine {
     const usdc = await this.cfg.publicClient.readContract({ address: this.cfg.lock, abi: LOCK_ABI, functionName: "usdc" });
     if (usdc.toLowerCase() !== this.cfg.usdc.toLowerCase()) throw new Error("lock's USDC differs from the configured one");
     if (this.cfg.elysium.account.type !== "local") throw new Error("the Elysium account must be a local key (it signs lock terms)");
+    const t = this.cfg.timing;
+    if (t.refundAfterMs - t.lockSeconds * 1000 - t.claimWindowMs - LOCK_MARGIN_MS - FUND_MARGIN_MS < QUOTE_LIFE_MS + PAY_WINDOW_MS + 60_000) {
+      throw new Error("the timing leaves no time to fund a held swap's escrow");
+    }
+    // In standard mode a usdSend pays from perp, so perp's withdrawable is what the LP can fund escrows with.
+    if (!(await isStandard(this.cfg.network, this.core.address))) throw new Error("the LP's HyperCore account must be in standard mode, its USDC on perp");
     this.chainId = await this.cfg.publicClient.getChainId();
   }
 
@@ -260,18 +336,20 @@ export class LpEngine {
 
   /** `client` identifies the caller (its address, hashed before it is stored). */
   async handle(path: string, body: unknown, client = "local"): Promise<unknown> {
+    // An IPv6 client comes as its /64; a host commonly holds a whole /48.
+    const group = client.endsWith("::/64") ? `${client.split(":").slice(0, 3).join(":")}::/48` : client;
+    const hashed = () => createHash("sha256").update(group).digest("hex").slice(0, 16);
     switch (path) {
       case "/quote":
         return this.quote(body);
+      case "/hold":
+        return this.onHold(body, hashed());
       case "/refund":
         return this.onRefund(body);
       case "/locked":
         return this.onLocked(body);
-      case "/escrow": {
-        // An IPv6 client comes as its /64; a host commonly holds a whole /48.
-        const group = client.endsWith("::/64") ? `${client.split(":").slice(0, 3).join(":")}::/48` : client;
-        return this.onEscrow(body, createHash("sha256").update(group).digest("hex").slice(0, 16));
-      }
+      case "/escrow":
+        return this.onEscrow(body, hashed());
       case "/presig":
         return this.onPresig(body);
       default:
@@ -291,18 +369,140 @@ export class LpEngine {
     return freshHead(client, () => this.serial(async () => ((await headIsStale(client)) ? this.cfg.elysium.sendTransaction({ to: me, value: 0n }) : null)));
   }
 
-  /**
-   * Swaps holding a room: those being taken and those holding the LP's funds. A toElysium swap
-   * waiting for its pre-signature holds none (capped apart by MAX_WAITING).
-   */
+  /** True while a swap's funds are set aside: being asked for, being taken, or held and not lapsed. */
+  private holding(s: Swap, now: number): boolean {
+    if (this.taking.has(s.id) || this.asking.has(s.id)) return true;
+    if (s.stage === "held") return now <= (s.paid ? this.lastFunding(s) : (s.heldAt ?? s.createdAt) + PAY_WINDOW_MS);
+    if (s.dir !== "toElysium" || s.stage !== "escrowed") return false;
+    return now <= (s.paid ? this.presigBy(s) : (s.escrowedAt ?? s.createdAt) + PAY_WINDOW_MS);
+  }
+
+  /** Swaps holding a room: those with funds set aside, being taken, or holding the LP's funds. */
   private rooms(except?: string): number {
+    const now = this.cfg.clock.now();
     let n = 0;
     for (const s of this.swaps.values()) {
       if (s.id === except) continue;
-      if (this.taking.has(s.id)) n++;
-      else if (OPEN.includes(s.stage) && s.stage !== "quoted" && !(s.dir === "toElysium" && s.stage === "escrowed")) n++;
+      const waiting = s.stage === "quoted" || s.stage === "held" || (s.dir === "toElysium" && s.stage === "escrowed");
+      if (waiting ? this.holding(s, now) : OPEN.includes(s.stage)) n++;
     }
     return n;
+  }
+
+  /** Swaps one client has funds set aside for. */
+  private holdsOf(client: string): number {
+    const now = this.cfg.clock.now();
+    return [...this.swaps.values()].filter((s) => (this.asking.get(s.id) ?? s.client) === client && this.holding(s, now)).length;
+  }
+
+  /** What a swap may still take from the LP. Funds already sent or locked have left its balances. */
+  private need(s: Swap, now: number): Need {
+    const all = setAside(s.dir, s.token, s.usdc, BigInt(s.amount));
+    if (s.dir === "toCore") {
+      // Set aside from the hold until the escrow is funded (counted twice while funding, never less).
+      if (s.stage === "opening" || ((s.stage === "quoted" || s.stage === "held") && this.holding(s, now))) return all;
+      return s.stage === "escrowed" && s.secret ? { ...NONE, gas: all.gas } : NONE;
+    }
+    // A lock being sent still counts until its receipt, after its tokens left the LP's balance.
+    if ((s.stage === "quoted" || s.stage === "escrowed" || s.stage === "locked") && this.holding(s, now)) return all;
+    return s.stage === "locked" ? { ...NONE, gas: GAS.refund + GAS.poke } : NONE;
+  }
+
+  /** The LP's live balances: perp USDC on HyperCore (8 decimals), HYPE and USDC on Elysium, and the fee cap. */
+  private async balances(uses: Need) {
+    const me = this.cfg.elysium.account.address;
+    const [core, hype, usdc, fees] = await Promise.all([
+      uses.core > 0n ? withdrawable(this.cfg.network, this.core.address).then((v) => parseUnits(v, 8)) : 0n,
+      this.cfg.publicClient.getBalance({ address: me }),
+      uses.usdc > 0n ? this.cfg.publicClient.readContract({ address: this.cfg.usdc, abi: erc20Abi, functionName: "balanceOf", args: [me] }) : 0n,
+      this.cfg.publicClient.estimateFeesPerGas(),
+    ]);
+    return { have: { core, hype, usdc }, feeCap: fees.maxFeePerGas };
+  }
+
+  /**
+   * Before a taker pays: why the LP's balances cannot cover every swap it set funds aside for, plus
+   * `extra` (a swap not yet in the book); null when they can. Only the balances `uses` draws on are judged.
+   */
+  private async shortfall(uses: Need, extra: Need = NONE): Promise<string | null> {
+    const now = this.cfg.clock.now();
+    const sum = { ...extra };
+    for (const s of this.swaps.values()) {
+      const n = this.need(s, now);
+      sum.core += n.core;
+      sum.hype += n.hype;
+      sum.usdc += n.usdc;
+      sum.gas += n.gas;
+    }
+    const { have, feeCap } = await this.balances(uses);
+    return lacking(sum, have, feeCap, uses);
+  }
+
+  private ownNeed(s: Swap): Need {
+    return setAside(s.dir, s.token, s.usdc, BigInt(s.amount));
+  }
+
+  /**
+   * Near the end of an unpaid reservation (`payBy`), looks once a tick for the taker's payment:
+   * the escrow holding at least `paid` (the activation, or the whole toElysium amount). Seen in
+   * time, the funds stay set aside; a reservation that lapses unpaid is a strike for its address.
+   */
+  private async lookForPayment(s: Swap, now: number, paid: bigint, payBy: number) {
+    if (now > payBy) {
+      if (!this.struck.has(s.id) && !this.taking.has(s.id) && s.client) {
+        // Old strikes and swaps no longer kept are dropped on the way.
+        for (const id of this.struck) if (!this.swaps.has(id)) this.struck.delete(id);
+        for (const [c, times] of this.strikes) if (!times.some((t) => t > now - STRIKE_MS)) this.strikes.delete(c);
+        this.struck.add(s.id);
+        this.strikes.set(s.client, [...(this.strikes.get(s.client) ?? []).filter((t) => t > now - STRIKE_MS), now]);
+      }
+      return;
+    }
+    if (now < payBy - 6_000) return;
+    const seen = (await heldUsdc(this.cfg.network, s.escrow!)) >= paid;
+    // Only a payment seen before the reservation lapsed keeps it; a later one is admitted again on arrival.
+    if (seen && this.cfg.clock.now() <= payBy) this.set(s, { paid: true });
+  }
+
+  /** True while an address has let too many holds lapse unpaid. */
+  private struckOut(client: string, now: number): boolean {
+    return (this.strikes.get(client) ?? []).filter((t) => t > now - STRIKE_MS).length >= STRIKES;
+  }
+
+  /** The latest a toCore escrow is funded: its lock must still fit before the LP's refund opens. */
+  private lastFunding(s: Swap): number {
+    const t = this.cfg.timing;
+    return s.refundNonce - DAY_MS - t.lockSeconds * 1000 - t.claimWindowMs - LOCK_MARGIN_MS - FUND_MARGIN_MS;
+  }
+
+  /** The latest a toElysium pre-signature is taken: the lock and the LP's claim must fit before the taker's refund opens. */
+  private presigBy(s: Swap): number {
+    const t = this.cfg.timing;
+    const fits = s.refundNonce - DAY_MS - t.lockSeconds * 1000 - t.claimWindowMs - LOCK_MARGIN_MS;
+    return Math.min((s.escrowedAt ?? s.createdAt) + WAITING_MS, fits);
+  }
+
+  /**
+   * After the taker paid: the swap's funds were set aside then, and every other swap takes only
+   * what it set aside, so only the swap's own funds are checked. This fails only when a balance
+   * changed from outside the LP (a withdrawal).
+   */
+  private async ownShortfall(s: Swap): Promise<string | null> {
+    const own = this.ownNeed(s);
+    const { have, feeCap } = await this.balances(own);
+    return lacking(own, have, feeCap);
+  }
+
+  /** Why a new toCore swap from `taker` is refused, or null. `self` is the swap asking, when it already exists. */
+  private toCoreRefusal(taker: Address, now: number, self?: string): string | null {
+    const pending = (s: Swap) => (s.stage === "held" || s.stage === "quoted" ? this.holding(s, now) : ["opening", "escrowed", "refunding"].includes(s.stage));
+    const recent = [...this.swaps.values()].filter((s) => s.id !== self && s.dir === "toCore" && ((s.refundAt ?? 0) > now - DAY_MS || pending(s)));
+    // Nonces already used, plus one more attempt for every swap that may still refund (and this one).
+    const used = recent.reduce((n, s) => n + (s.futureNonces ?? 0), 0) + (recent.filter(pending).length + 1) * PER_ATTEMPT;
+    if (used > FUTURE_NONCE_BUDGET) return "LP is not quoting toCore swaps for now";
+    const mine = recent.filter((s) => s.refundAt && s.taker.core.toLowerCase() === taker.toLowerCase()).length;
+    if (mine >= WALKAWAYS_PER_TAKER) return "too many unfinished swaps from this taker";
+    return null;
   }
 
   /** Runs the taking of a quote while holding a room for it; only maxOpen swaps are open at once. */
@@ -359,21 +559,18 @@ export class LpEngine {
     const all = [...this.swaps.values()];
     if (this.rooms() >= this.cfg.maxOpen) throw new Error("LP is busy");
     if (all.filter((s) => s.stage === "quoted" && s.expiresAt > now).length >= MAX_QUOTED) throw new Error("LP is busy");
-    if (dir === "toCore") {
-      const pending = (s: Swap) => ["opening", "escrowed", "refunding"].includes(s.stage);
-      const recent = all.filter((s) => s.dir === "toCore" && ((s.refundAt ?? 0) > now - DAY_MS || pending(s)));
-      // Nonces already used, plus one more attempt for every swap that may still refund (and this one).
-      const used = recent.reduce((n, s) => n + (s.futureNonces ?? 0), 0) + (recent.filter(pending).length + 1) * PER_ATTEMPT;
-      if (used > FUTURE_NONCE_BUDGET) throw new Error("LP is not quoting toCore swaps for now");
-      const mine = recent.filter((s) => s.refundAt && s.taker.core.toLowerCase() === taker.core.toLowerCase()).length;
-      if (mine >= WALKAWAYS_PER_TAKER) throw new Error("too many unfinished swaps from this taker");
-    }
+    const refusal = dir === "toCore" ? this.toCoreRefusal(taker.core, now) : null;
+    if (refusal) throw new Error(refusal);
 
     // toCore: the taker's activation leaves ACTIVATION_DUST in the escrow, so the LP funds the rest.
     if (dir === "toCore" && u8 <= parseUnits(ACTIVATION_DUST, 8)) throw new Error("amount too small");
     const priced = dir === "toCore" ? formatUnits(u8 - parseUnits(ACTIVATION_DUST, 8), 8) : usdc;
     const amount = await this.price(dir, token, priced);
     if (amount > (token === HYPE ? this.caps.hype : this.caps.usdc)) throw new Error("amount above the lock's cap");
+    // A quote sets nothing aside (takers ask many LPs); it is only given when the funds are there now.
+    const own = setAside(dir, token, usdc, amount);
+    const short = await this.shortfall(own, own);
+    if (short) throw new Error(short);
     const s: Swap = {
       id: randomBytes(16).toString("hex"),
       dir,
@@ -413,9 +610,40 @@ export class LpEngine {
 
   // --- toCore: the LP funds an escrow on HyperCore and is paid on Elysium ---
 
+  /** Sets the swap's USDC aside, before the taker pays the escrow's activation; asked while the quote lasts. */
+  private async onHold(body: unknown, client: string) {
+    const s = this.swap(body, ["quoted", "held"], "toCore");
+    return this.exclusive(s.id, async () => {
+      const now = this.cfg.clock.now();
+      // A repeated /hold (its answer lost on the way) gets the same answer.
+      if (s.stage === "held") {
+        if (s.client !== client || !this.holding(s, now)) throw new Error("swap is held");
+        return { payBy: (s.heldAt ?? s.createdAt) + PAY_WINDOW_MS, fundBy: this.lastFunding(s) };
+      }
+      if (now > s.expiresAt) throw new Error("quote expired");
+      // Counted from here on, so holds asked at once all see each other; kept out of the state
+      // file until it is granted.
+      this.asking.set(s.id, client);
+      try {
+        if (this.rooms(s.id) >= this.cfg.maxOpen) throw new Error("LP is busy");
+        if (this.holdsOf(client) > HOLDS_PER_CLIENT) throw new Error("too many open swaps from this address");
+        if (this.struckOut(client, now)) throw new Error("too many unpaid holds from this address");
+        const refusal = this.toCoreRefusal(s.taker.core, now, s.id);
+        if (refusal) throw new Error(refusal);
+        const short = await this.shortfall(this.ownNeed(s));
+        if (short) throw new Error(short);
+        this.set(s, { stage: "held", client, heldAt: this.cfg.clock.now() });
+      } finally {
+        this.asking.delete(s.id);
+      }
+      this.cfg.log(`swap ${s.id} holds ${s.usdc} USDC`);
+      return { payBy: s.heldAt! + PAY_WINDOW_MS, fundBy: this.lastFunding(s) };
+    });
+  }
+
   private async onRefund(body: unknown) {
     // "opening" passes here so a resend made while the escrow is being funded hears "swap is busy".
-    const s = this.swap(body, ["quoted", "opening", "escrowed"], "toCore");
+    const s = this.swap(body, ["held", "opening", "escrowed"], "toCore");
     return this.exclusive(s.id, async () => {
       const sig = field<Signature>(body, "signature", isSig);
       // The taker leads its claim, so it picks the claim's nonce.
@@ -428,8 +656,15 @@ export class LpEngine {
         if (!s.secret) throw new Error("swap can no longer be claimed");
         return { presig: s.lpPresig, deadline: s.deadline, lockSig: s.lockSig };
       }
-      if (s.stage !== "quoted") throw new Error(`swap is ${s.stage}`);
-      if (this.cfg.clock.now() > s.expiresAt) throw new Error("quote expired");
+      if (s.stage !== "held") throw new Error(`swap is ${s.stage}`);
+      const now = this.cfg.clock.now();
+      if (now > this.lastFunding(s)) throw new Error("too late to fund the escrow");
+      // A /refund after its hold lapsed (a slow activation) is taken when the funds can be set aside again.
+      const lapsed = !this.holding(s, now);
+      if (lapsed) {
+        const refusal = this.toCoreRefusal(s.taker.core, now, s.id);
+        if (refusal) throw new Error(refusal);
+      }
       return this.withRoom(s.id, async () => {
         assertFreshNonce(claimNonce, this.cfg.clock.now());
         const refund = sendUsdc(this.cfg.network, this.core.address, s.usdc, s.refundNonce);
@@ -443,8 +678,10 @@ export class LpEngine {
         // The LP funds usdc - dust, so an activation that left less than the dust is refused.
         if ((await heldUsdc(this.cfg.network, s.escrow!)) < parseUnits(ACTIVATION_DUST, 8)) throw new Error("escrow is not activated");
         if (await multiSigSigners(this.cfg.network, s.escrow!)) throw new Error("escrow already exists");
+        const short = lapsed ? await this.shortfall(this.ownNeed(s)) : await this.ownShortfall(s);
+        if (short) throw new Error(short);
         // Saved before any USDC moves: without it the escrow could not come back.
-        this.set(s, { refundSig: sig, claimNonce, stage: "opening" });
+        this.set(s, { refundSig: sig, claimNonce, stage: "opening", paid: true });
         await openEscrow({
           network: this.cfg.network,
           funder: this.core,
@@ -460,7 +697,8 @@ export class LpEngine {
         // count against the LP's record when the LP really agreed to it.
         const head = await this.freshHead();
         const { deadline, endsMs } = lockDeadline(head.timestamp, this.cfg.clock, this.cfg.timing.lockSeconds);
-        if (endsMs + this.cfg.timing.claimWindowMs > s.refundNonce - DAY_MS) {
+        // Stricter than the taker's own check, so a lock the LP agrees to is one the taker sends.
+        if (endsMs + this.cfg.timing.claimWindowMs + LOCK_MARGIN_MS > s.refundNonce - DAY_MS) {
           this.set(s, { stage: "escrowed", escrowKey: undefined, secret: undefined });
           throw new Error("too late to lock");
         }
@@ -581,17 +819,13 @@ export class LpEngine {
     const s = this.swap(body, "quoted", "toElysium");
     return this.exclusive(s.id, async () => {
       if (this.cfg.clock.now() > s.expiresAt) throw new Error("quote expired");
-      // The LP's refund signature costs the taker nothing, so swaps waiting for a pre-signature are
-      // capped in total and per client (counting calls in progress), and dropped after WAITING_MS.
-      const waiting = [
-        ...[...this.swaps.values()].filter((x) => x.dir === "toElysium" && x.stage === "escrowed").map((x) => x.client),
-        ...this.escrowing.values(),
-      ];
-      // A full LP turns the taker away before it funds an escrow it could not lock against.
-      if (waiting.length >= MAX_WAITING || this.rooms() >= this.cfg.maxOpen) throw new Error("LP is busy");
-      if (waiting.filter((c) => c === client).length >= WAITING_PER_CLIENT) throw new Error("too many open escrows from this address");
-      this.escrowing.set(s.id, client);
+      // The swap's tokens are set aside from here, so a full or short LP turns the taker away
+      // before it funds an escrow.
+      this.asking.set(s.id, client);
       try {
+        if (this.rooms(s.id) >= this.cfg.maxOpen) throw new Error("LP is busy");
+        if (this.holdsOf(client) > HOLDS_PER_CLIENT) throw new Error("too many open escrows from this address");
+        if (this.struckOut(client, this.cfg.clock.now())) throw new Error("too many unpaid holds from this address");
         const escrow = field<Address>(body, "escrow", isAddr);
         const point = field<Hex>(body, "point", isHex(33));
         addressOf(point);
@@ -600,14 +834,16 @@ export class LpEngine {
         if ([this.core.address, s.taker.core].some((a) => a.toLowerCase() === lower)) throw new Error("bad escrow");
         if ([...this.swaps.values()].some((x) => x.escrow?.toLowerCase() === lower)) throw new Error("escrow was used before");
         if (await multiSigSigners(this.cfg.network, escrow)) throw new Error("escrow already exists");
+        const short = await this.shortfall(this.ownNeed(s));
+        if (short) throw new Error(short);
         const refund = sendUsdc(this.cfg.network, s.taker.core, s.usdc, s.refundNonce);
         const refundSignature = await signInner(this.core, refund, escrow, s.taker.core);
         // The LP leads the claim, so it picks the claim's nonce.
         const claimNonce = this.cfg.clock.now();
         this.set(s, { escrow, point, claimNonce, stage: "escrowed", escrowedAt: this.cfg.clock.now(), client });
-        return { refundSignature, claimNonce };
+        return { refundSignature, claimNonce, payBy: s.escrowedAt! + PAY_WINDOW_MS, presigBy: this.presigBy(s) };
       } finally {
-        this.escrowing.delete(s.id);
+        this.asking.delete(s.id);
       }
     });
   }
@@ -622,36 +858,36 @@ export class LpEngine {
         return { deadline: s.deadline };
       }
       if (s.stage !== "escrowed") throw new Error(`swap is ${s.stage}`);
-      if (this.cfg.clock.now() > (s.escrowedAt ?? s.createdAt) + WAITING_MS) throw new Error("pre-signature came too late");
+      const now = this.cfg.clock.now();
+      if (now > this.presigBy(s)) throw new Error("pre-signature came too late");
+      // A pre-signature after the escrow's funds were no longer set aside is taken when they can be again.
+      const lapsed = !this.holding(s, now);
       // Locking commits the LP's funds, so it needs a room.
       return this.withRoom(s.id, async () => {
         if ((s.tries ?? 0) >= 3) throw new Error("too many attempts");
-        this.set(s, { tries: (s.tries ?? 0) + 1 });
         const claim = sendUsdc(this.cfg.network, this.core.address, s.usdc, s.claimNonce!);
         const digest = innerDigest(claim, s.escrow!, this.core.address);
         if (!verifyPresig(s.taker.key, s.taker.core, s.point!, digest, presig)) throw new Error("pre-signature does not verify");
         await escrowReady(this.cfg.network, s.escrow!, [this.core.address, s.taker.core], s.usdc);
+        // Before any gas is spent, so a busy or short LP can be asked again at no cost.
+        const short = lapsed ? await this.shortfall(this.ownNeed(s)) : await this.ownShortfall(s);
+        if (short) throw new Error(short);
+        // Counted from here: refusals for a busy or short LP do not use up the tries.
+        this.set(s, { tries: (s.tries ?? 0) + 1, paid: true });
         const head = await this.freshHead();
         const { deadline, endsMs } = lockDeadline(head.timestamp, this.cfg.clock, this.cfg.timing.lockSeconds);
         // After the taker claims, the LP needs claimWindowMs to take the escrow before its refund opens.
         if (endsMs + this.cfg.timing.claimWindowMs > s.refundNonce - DAY_MS) throw new Error("too late to lock");
         const amount = BigInt(s.amount);
-        if (s.token !== HYPE) {
-          await this.serial(() =>
-            this.cfg.elysium.writeContract({ address: s.token, abi: erc20Abi, functionName: "approve", args: [this.cfg.lock, amount] }),
-          );
-        }
         const point = addressOf(s.point!);
         const id = lockId(this.cfg.elysium.account.address, s.taker.elysium, s.token, amount, point, deadline);
-        // Saved as locked before sending: a lock that lands unseen is still watched and refunded.
-        this.set(s, { presig, lockId: id, deadline: deadline.toString(), stage: "locked" });
+        // Approval and lock are one job of the queue, so another swap's approval cannot land in
+        // between. Saved as locked before the lock is sent: a lock that lands unseen is still
+        // watched and refunded.
         await this.serial(() =>
-          this.cfg.elysium.writeContract({
-            address: this.cfg.lock,
-            abi: LOCK_ABI,
-            functionName: "lock",
-            args: [s.taker.elysium, s.token, amount, point, deadline, "0x"],
-            value: s.token === HYPE ? amount : 0n,
+          approveAndLock(this.cfg.publicClient, this.cfg.elysium, this.cfg.lock, { payee: s.taker.elysium, token: s.token, amount, point, deadline, payeeSig: "0x" }, (approvedAt) => {
+            if (approvedAt !== null && approvedAt + MIN_CLAIM_WINDOW > deadline) throw new Error("too late to lock");
+            this.set(s, { presig, lockId: id, deadline: deadline.toString(), stage: "locked" });
           }),
         );
         this.cfg.log(`swap ${s.id} locked ${amount} for ${s.taker.elysium} until ${deadline}`);
@@ -664,9 +900,9 @@ export class LpEngine {
     if (s.stage === "escrowed") {
       // No pre-signature before the taker's refund opened: the escrow goes back to the taker.
       if (now >= s.refundNonce - DAY_MS) return this.set(s, { stage: "failed", note: "taker never sent the pre-signature" });
-      // Judged by time alone, so waiting swaps cost no HyperCore calls; a funded escrow still comes
-      // back to its taker with the refund the LP signed.
-      if (now > (s.escrowedAt ?? s.createdAt) + WAITING_MS) this.set(s, { stage: "failed", note: "no pre-signature in time" });
+      // A funded escrow still comes back to its taker with the refund the LP signed.
+      if (now > this.presigBy(s)) return this.set(s, { stage: "failed", note: "no pre-signature in time" });
+      if (!s.paid) await this.lookForPayment(s, now, parseUnits(s.usdc, 8), (s.escrowedAt ?? s.createdAt) + PAY_WINDOW_MS);
       return;
     }
     if (!s.lockId || !s.deadline || !s.presig) return;
@@ -716,6 +952,9 @@ export class LpEngine {
     }
     if (state === LockState.None && expired) return this.set(s, { stage: "failed", note: "lock never landed" });
     if (state === LockState.Locked && expired) {
+      // Each try may cost gas, so a refund that keeps failing is left to the operator.
+      if ((s.refundTries ?? 0) >= 5) return this.set(s, { stage: "stuck", note: "lock refund failed five times" });
+      this.set(s, { refundTries: (s.refundTries ?? 0) + 1 });
       const id = s.lockId;
       await this.serial(() => this.cfg.elysium.writeContract({ address: this.cfg.lock, abi: LOCK_ABI, functionName: "refund", args: [id] })).catch(
         (e) => this.cfg.log(`swap ${s.id} lock refund: ${String(e).slice(0, 200)}`),
@@ -742,12 +981,15 @@ export class LpEngine {
 
   private async step(s: Swap): Promise<void> {
     const now = this.cfg.clock.now();
-    if (s.stage === "quoted") {
-      // An untaken quote holds no signature and no funds.
-      if (now > s.expiresAt + 120_000) {
+    if (s.stage === "quoted" || s.stage === "held") {
+      // An untaken quote or hold holds no signature, and no funds once it lapsed.
+      const end = s.stage === "held" ? this.lastFunding(s) : s.expiresAt;
+      if (now > end + 120_000 && !this.taking.has(s.id)) {
         this.swaps.delete(s.id);
         this.save();
+        return;
       }
+      if (s.stage === "held" && !s.paid) await this.lookForPayment(s, now, parseUnits(ACTIVATION_DUST, 8), (s.heldAt ?? s.createdAt) + PAY_WINDOW_MS);
       return;
     }
     return s.dir === "toCore" ? this.stepToCore(s, now) : this.stepToElysium(s, now);

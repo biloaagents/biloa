@@ -99,7 +99,8 @@ export async function activateEscrow(o: { network: Network; funder: LocalAccount
   o.log(`escrow ${o.escrow} activated with ${amount} USDC`);
 }
 
-const isStandard = async (network: Network, user: Address) =>
+/** True when the account keeps perp and spot apart (standard mode): its usdSend then pays from perp. */
+export const isStandard = async (network: Network, user: Address) =>
   (await info(network, { type: "userAbstraction", user: user.toLowerCase() })) === "disabled";
 
 /** Puts an account in standard mode and moves its free spot USDC to perp, signed by its own key. */

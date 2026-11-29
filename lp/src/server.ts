@@ -3,7 +3,7 @@
 import { type IncomingMessage, createServer } from "node:http";
 import { isIP } from "node:net";
 
-const PATHS = new Set(["/quote", "/refund", "/locked", "/escrow", "/presig"]);
+const PATHS = new Set(["/quote", "/hold", "/refund", "/locked", "/escrow", "/presig"]);
 const MAX_BODY = 16 * 1024;
 
 export function clean(e: unknown): string {
