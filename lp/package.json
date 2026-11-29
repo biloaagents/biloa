@@ -1,0 +1,23 @@
+{
+  "name": "@biloa/lp",
+  "version": "0.1.0",
+  "description": "Biloa LP agent: quotes and settles swaps between Elysium and HyperCore",
+  "license": "MIT",
+  "type": "module",
+  "private": true,
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "test": "node --test --test-reporter=tap dist/test/*.test.js"
+  },
+  "dependencies": {
+    "@biloa/sdk": "file:../sdk/js",
+    "viem": "2.58.8"
+  },
+  "devDependencies": {
+    "@types/node": "26.6.11",
+    "typescript": "7.0.2"
+  }
+}
