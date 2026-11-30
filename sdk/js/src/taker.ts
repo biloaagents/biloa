@@ -54,8 +54,11 @@ import {
   isUint,
   lockEndsMs,
   openEscrow,
+  CLAIM_NONCES,
   CLAIM_RETRY_MS,
   MULTISIG_SETTLE_MS,
+  claimNonces,
+  isPresigs,
   isWait,
   submitRefundWhenOpen,
   submitTransfer,
@@ -121,6 +124,8 @@ export interface TakerConfig {
   journal: string;
   /** Bounds the taker accepts for a quote's timing. */
   limits?: { maxRefundAfterMs: number; maxLockSeconds: number; minClaimWindowMs: number };
+  /** How long after seeing the escrow converted its first claim is sent (tests set it lower). */
+  settleMs?: number;
 }
 
 // --- journal ---
@@ -140,6 +145,8 @@ export interface ToCoreRecord {
   refundNonce: number;
   claimNonce: number;
   presig: Hex;
+  /** The LP's pre-signatures for every nonce of the claim (claimNonces); presig is the first. */
+  presigs?: Hex[];
   lockId: Hex;
   deadline: string;
   fromBlock: string;
@@ -357,18 +364,22 @@ export async function takeToCore(cfg: TakerConfig, q: Quote, o: { token: Address
   // The refund lets the LP take its own USDC back after τ; nothing more of the taker's is at stake yet.
   // The taker leads the claim, so it picks the claim's nonce.
   const refund = sendUsdc(cfg.network, q.lp.core, q.usdc, q.refundNonce);
-  const claimNonce = cfg.clock.now();
+  // The claim's later tries use the next nonces, kept from the clock for it.
+  const claimNonce = cfg.clock.now(CLAIM_NONCES);
   const body = { id: q.id, signature: await signInner(core, refund, escrow, q.lp.core), claimNonce };
   // A busy or short LP is asked again until its funding deadline: other holds lapse within seconds.
   const res = await sendAgainOnLoss(cfg.send, "/refund", body, cfg.log, 5 * 60_000, 5_000, (m) => transient(m) && cfg.clock.now() < fundBy);
-  const presig = field<Hex>(res, "presig", isHex(162));
+  const presigs = field<Hex[]>(res, "presigs", isPresigs);
+  const presig = presigs[0]!;
   // The LP signs the lock's terms, so the lock counts toward its record in BiloaLock.
   const deadline = BigInt(field<string>(res, "deadline", isUint));
   const lockSig = field<Hex>(res, "lockSig", isHex(65));
-  const claim = sendUsdc(cfg.network, core.address, q.usdc, claimNonce);
-  if (!verifyPresig(q.lp.key, q.lp.core, q.point!, innerDigest(claim, escrow, core.address), presig)) {
-    throw new Error("LP pre-signature does not verify");
-  }
+  claimNonces(claimNonce).forEach((n, i) => {
+    const claim = sendUsdc(cfg.network, core.address, q.usdc, n);
+    if (!verifyPresig(q.lp.key, q.lp.core, q.point!, innerDigest(claim, escrow, core.address), presigs[i]!)) {
+      throw new Error("LP pre-signature does not verify");
+    }
+  });
   const point = addressOf(q.point!);
   const terms = { payer: cfg.elysium.account.address, token: o.token, amount, point, deadline };
   const signer = await termsSigner(await cfg.publicClient.getChainId(), cfg.lock, terms, lockSig);
@@ -393,6 +404,7 @@ export async function takeToCore(cfg: TakerConfig, q: Quote, o: { token: Address
     refundNonce: q.refundNonce,
     claimNonce,
     presig,
+    presigs,
     lockId: lockId(cfg.elysium.account.address, q.lp.elysium, o.token, amount, point, deadline),
     deadline: deadline.toString(),
     fromBlock: head.number.toString(),
@@ -454,16 +466,19 @@ export async function finishToCore(cfg: TakerConfig, rec: ToCoreRecord): Promise
 
   const secret = await revealedSecret(cfg.publicClient, cfg.lock, rec.lockId, BigInt(rec.fromBlock));
   if (!secret) throw new Error("claimed lock without a secret");
-  const claim = sendUsdc(cfg.network, core.address, rec.usdc, rec.claimNonce);
-  const lpSig = complete(rec.presig, secret, innerDigest(claim, rec.escrow, core.address), rec.lpCore);
-  const own = await signInner(core, claim, rec.escrow, core.address);
   const users = [rec.lpCore, core.address];
+  const nonces = claimNonces(rec.claimNonce).slice(0, rec.presigs?.length ?? 1);
+  const presigs = rec.presigs ?? [rec.presig];
   // A new escrow refuses actions at first, and a refused claim's nonce is held back for minutes:
-  // the first send waits until the escrow is settled. Transport errors are tried again at once,
-  // HyperCore's waits every CLAIM_RETRY_MS; past WAIT_LIMIT_MS a later run takes over.
-  await sleep((rec.readyAt ?? Date.now()) + MULTISIG_SETTLE_MS - Date.now());
+  // the first send waits until the escrow is settled, and each wait HyperCore asks for moves on to
+  // the claim's next nonce after CLAIM_RETRY_MS. Transport errors are tried again at once with the
+  // same one; past WAIT_LIMIT_MS a later run takes over.
+  await sleep((rec.readyAt ?? Date.now()) + (cfg.settleMs ?? MULTISIG_SETTLE_MS) - Date.now());
   const waitEnd = Date.now() + WAIT_LIMIT_MS;
-  for (;;) {
+  for (let k = 0; ; ) {
+    const claim = sendUsdc(cfg.network, core.address, rec.usdc, nonces[k % nonces.length]!);
+    const lpSig = complete(presigs[k % nonces.length]!, secret, innerDigest(claim, rec.escrow, core.address), rec.lpCore);
+    const own = await signInner(core, claim, rec.escrow, core.address);
     if (units(await withdrawable(cfg.network, rec.escrow)) < units(rec.usdc)) {
       if (rec.claimSent) {
         set("unconfirmed");
@@ -481,7 +496,8 @@ export async function finishToCore(cfg: TakerConfig, rec: ToCoreRecord): Promise
       const wait = isWait(e);
       if (isRefusal(e) && !wait) throw e;
       if (wait && Date.now() > waitEnd) throw e;
-      cfg.log(`claim submit: ${String(e).slice(0, 200)}; retrying`);
+      if (wait) k++;
+      cfg.log(`claim submit: ${String(e).slice(0, 200)}; retrying${wait ? ` with nonce ${nonces[k % nonces.length]}` : ""}`);
       await sleep(wait ? CLAIM_RETRY_MS : 3_000);
     }
   }
@@ -513,13 +529,14 @@ export async function takeToElysium(cfg: TakerConfig, q: Quote, o: { token: Addr
   if (rec.stage !== "funded") return finishToElysium(cfg, rec);
 
   // The LP leads the claim and picked its nonce in /escrow.
-  const claimNonce = rec.claimNonce;
-  const claim = sendUsdc(cfg.network, q.lp.core, q.usdc, claimNonce);
-  const pre = presign(cfg.coreKey, pointOf(rec.secret), innerDigest(claim, rec.escrow, q.lp.core));
+  // One pre-signature for each nonce of the LP's claim; only one can take the escrow.
+  const pres = claimNonces(rec.claimNonce).map((n) =>
+    presign(cfg.coreKey, pointOf(rec.secret), innerDigest(sendUsdc(cfg.network, q.lp.core, q.usdc, n), rec.escrow, q.lp.core)),
+  );
   try {
     // A busy or short LP is asked again until its pre-signature deadline.
     const by = rec.presigBy ?? 0;
-    const locked = await sendAgainOnLoss(cfg.send, "/presig", { id: q.id, presig: pre }, cfg.log, 5 * 60_000, 5_000, (m) => transient(m) && cfg.clock.now() < by);
+    const locked = await sendAgainOnLoss(cfg.send, "/presig", { id: q.id, presig: pres[0], presigs: pres }, cfg.log, 5 * 60_000, 5_000, (m) => transient(m) && cfg.clock.now() < by);
     const deadline = field<string>(locked, "deadline", isUint);
     const id = lockId(q.lp.elysium, cfg.elysium.account.address, o.token, BigInt(q.amount), addressOf(pointOf(rec.secret)), BigInt(deadline));
     saveRecord(cfg.journal, Object.assign(rec, { stage: "presigned", lockId: id, deadline }));

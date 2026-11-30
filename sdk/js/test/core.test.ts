@@ -4,9 +4,13 @@ import { test } from "node:test";
 import { type Hex, recoverAddress, serializeSignature } from "viem";
 import { generatePrivateKey, privateKeyToAccount } from "viem/accounts";
 import {
+  CLAIM_NONCES,
+  Clock,
   addressOf,
+  claimNonces,
   complete,
   innerDigest,
+  isPresigs,
   multiSig,
   newSecret,
   pointOf,
@@ -93,4 +97,28 @@ test("a completed signature fits the multisig action in wire form", () => {
   const a = multiSig(escrow.address, taker.address, action, [sig]);
   assert.deepEqual(a.signatures[0], wire(sig));
   assert.match(a.signatures[0]!.r, /^0x[1-9a-f][0-9a-f]*$/);
+});
+
+test("a claim is pre-signed for each of its nonces, and the clock keeps them for it", async () => {
+  const clock = new Clock(0);
+  const first = clock.now(CLAIM_NONCES);
+  assert.ok(clock.now() >= first + CLAIM_NONCES, "later nonces come after the claim's");
+  const nonces = claimNonces(first);
+  assert.deepEqual(nonces, Array.from({ length: CLAIM_NONCES }, (_, i) => first + i));
+  const { lpKey, lp, taker, escrow } = setup();
+  const t = newSecret();
+  const pres = nonces.map((n) => presign(lpKey, pointOf(t), innerDigest(sendUsdc("Mainnet", taker.address, "10", n), escrow.address, taker.address)));
+  assert.equal(isPresigs(pres), true);
+  assert.equal(isPresigs(pres.slice(1)), false);
+  assert.equal(isPresigs([...pres.slice(1), "0x01"]), false);
+  for (const [i, n] of nonces.entries()) {
+    const digest = innerDigest(sendUsdc("Mainnet", taker.address, "10", n), escrow.address, taker.address);
+    assert.equal(verifyPresig(pointOf(lpKey), lp.address, pointOf(t), digest, pres[i]!), true);
+    // Each pre-signature fits only its own nonce.
+    const other = innerDigest(sendUsdc("Mainnet", taker.address, "10", n + 1), escrow.address, taker.address);
+    assert.equal(verifyPresig(pointOf(lpKey), lp.address, pointOf(t), other, pres[i]!), false);
+    const sig = complete(pres[i]!, t, digest, lp.address);
+    const recovered = await recoverAddress({ hash: digest, signature: serializeSignature({ r: sig.r, s: sig.s, v: BigInt(sig.v) }) });
+    assert.equal(recovered, lp.address);
+  }
 });

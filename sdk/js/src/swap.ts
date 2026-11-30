@@ -44,16 +44,20 @@ export interface Timing {
 
 export const DEFAULT_TIMING: Timing = { refundAfterMs: 15 * 60_000, lockSeconds: 300, claimWindowMs: 5 * 60_000 };
 
-/** HyperCore's clock. now() never repeats a value, so nonces taken from it stay unique. */
+/**
+ * HyperCore's clock. now() never repeats a value, so nonces taken from it stay unique; now(span)
+ * keeps the next span - 1 values for the caller too (the nonces of a claim's later tries).
+ */
 export class Clock {
   private last = 0;
   constructor(public offsetMs: number) {}
   static async of(network: Network): Promise<Clock> {
     return new Clock(await serverOffsetMs(network));
   }
-  now(): number {
-    this.last = Math.max(Math.floor(Date.now() + this.offsetMs), this.last + 1);
-    return this.last;
+  now(span = 1): number {
+    const t = Math.max(Math.floor(Date.now() + this.offsetMs), this.last + 1);
+    this.last = t + span - 1;
+    return t;
   }
 }
 
@@ -218,13 +222,16 @@ export function lockEndsMs(
 
 /**
  * HyperCore refuses a new multisig's actions for a few seconds after its conversion ("too recent":
- * refused at 3 s, accepted at 7, 10 and 16 s on mainnet, 30 Nov 2026). The refused nonce is then
- * refused as a duplicate, re-signed or not, for minutes (still at 10 s, taken again at 646 s). So a
- * claim from an escrow is first sent MULTISIG_SETTLE_MS after the escrow was seen converted.
+ * refused at 3 s, accepted at 7, 10 and 16 s on mainnet, 30 Nov 2026), and then holds the refused
+ * nonce back for minutes, re-signed or not (still at 10 s, taken again at 646 s), while other
+ * nonces work. So a claim is first sent MULTISIG_SETTLE_MS after the escrow was seen converted, and
+ * it is pre-signed for CLAIM_NONCES consecutive nonces: a refusal moves on to the next nonce after
+ * CLAIM_RETRY_MS. The escrow holds exactly the claim's amount, so only one of them can take it.
  */
-export const MULTISIG_SETTLE_MS = 60_000;
-/** After a too-recent or duplicate answer, the same claim is sent again this often. */
-export const CLAIM_RETRY_MS = 60_000;
+export const MULTISIG_SETTLE_MS = 30_000;
+export const CLAIM_RETRY_MS = 20_000;
+export const CLAIM_NONCES = 4;
+export const claimNonces = (first: number) => Array.from({ length: CLAIM_NONCES }, (_, i) => first + i);
 
 /** True for an error HyperCore itself answered (a refusal), as opposed to a lost connection. */
 export const isRefusal = (e: unknown) => String(e).startsWith("Error: HyperCore refused");
@@ -348,5 +355,7 @@ export const isAddr = isHex(20);
 export const isAmount = (v: unknown) => typeof v === "string" && /^(0|[1-9]\d*)(\.\d{1,8})?$/.test(v);
 export const isUint = (v: unknown) => typeof v === "string" && /^(0|[1-9]\d{0,77})$/.test(v);
 export const isNonce = (v: unknown) => typeof v === "number" && Number.isSafeInteger(v) && v > 0;
+/** One pre-signature for each of a claim's nonces. */
+export const isPresigs = (v: unknown) => Array.isArray(v) && v.length === CLAIM_NONCES && v.every(isHex(162));
 export const isSig = (v: unknown) =>
   !!v && typeof v === "object" && isHex()((v as Signature).r) && isHex()((v as Signature).s) && [27, 28].includes((v as Signature).v);

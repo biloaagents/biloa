@@ -110,7 +110,11 @@ async function main() {
   const coreOf = (a: Address) => heldUsdc(NET, a);
   const endpoint = await ely.readContract({ address: d.registry, abi: ENDPOINT_ABI, functionName: "endpointOf", args: [p] });
   if (!endpoint) fail("the LP is not listed in the registry");
-  const log = (m: string) => say(`  ${m.replace(/https?:\/\/\S+/g, "[url]").slice(0, 300)}`);
+  let nextNonce = 0;
+  const log = (m: string) => {
+    if (m.includes("retrying with nonce")) nextNonce++;
+    say(`  ${m.replace(/https?:\/\/\S+/g, "[url]").slice(0, 300)}`);
+  };
   const cfg: TakerConfig = {
     network: NET,
     coreKey: keyOf("taker"),
@@ -121,6 +125,9 @@ async function main() {
     send: lpTransport(endpoint),
     log,
     journal: JOURNAL,
+    // T sends its toCore claim the moment it can, inside the new escrow's first seconds, so the
+    // run also shows a refused claim going through on its next pre-signed nonce.
+    settleMs: 0,
   };
   const state = loadState();
   const swapRecord = (dir: Dir) => {
@@ -338,6 +345,13 @@ async function main() {
     if (!same(out.lp, p)) fail(`${dir} went to LP ${out.lp}`);
     if (out.result !== "swapped") fail(`${dir} ended ${out.result}`);
     say(`SWAP_OK ${dir} ${SWAP} USDC in ${Math.round((Date.now() - t0) / 1000)} s (Elysium amount ${formatUnits(BigInt(out.amount), 6)} USDC)`);
+    if (dir === "toCore") {
+      say(
+        nextNonce > 0
+          ? `NEXT_NONCE_OK HyperCore refused T's first claim and took it on a next nonce (${nextNonce} move${nextNonce > 1 ? "s" : ""})`
+          : "NEXT_NONCE_UNUSED HyperCore took T's first claim at once; the next-nonce path did not run",
+      );
+    }
     await measure(dir);
   }
   // This run's end, or the end of an earlier run that stopped before it (nonces first, then the block).

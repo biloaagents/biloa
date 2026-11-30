@@ -40,8 +40,11 @@ import {
   isAmount,
   isHex,
   isNonce,
+  CLAIM_NONCES,
   CLAIM_RETRY_MS,
   MULTISIG_SETTLE_MS,
+  claimNonces,
+  isPresigs,
   isRefusal,
   isWait,
   isSig,
@@ -157,8 +160,12 @@ interface Swap {
   refundSig?: Signature;
   /** toElysium: the taker's pre-signature on the LP's claim. */
   presig?: Hex;
+  /** toElysium: the taker's pre-signatures for every nonce of the LP's claim (presig is the first). */
+  presigs?: Hex[];
   /** toCore: the LP's pre-signature on the taker's claim, kept to answer a repeated /refund. */
   lpPresig?: Hex;
+  /** toCore: the LP's pre-signatures for every nonce of the taker's claim (lpPresig is the first). */
+  lpPresigs?: Hex[];
   /** toCore: the LP's signature on the lock's terms, so the lock counts toward its record. */
   lockSig?: Hex;
   /** Nonce of the claim, picked by its leader (the taker for toCore, the LP for toElysium). */
@@ -173,6 +180,8 @@ interface Swap {
   readyAt?: number;
   /** toElysium: HyperCore asked to wait (too recent, or the nonce held back); no claim before this. */
   claimAt?: number;
+  /** toElysium: which of the claim's nonces is sent next. */
+  claimTry?: number;
   note?: string;
 }
 
@@ -670,7 +679,7 @@ export class LpEngine {
         if (!s.lpPresig || !s.lockSig || !s.deadline || !same || s.claimNonce !== claimNonce) throw new Error("swap is escrowed");
         // Without the secret the LP cannot claim, so the taker is not asked to lock.
         if (!s.secret) throw new Error("swap can no longer be claimed");
-        return { presig: s.lpPresig, deadline: s.deadline, lockSig: s.lockSig };
+        return { presig: s.lpPresig, presigs: s.lpPresigs ?? [s.lpPresig], deadline: s.deadline, lockSig: s.lockSig };
       }
       if (s.stage !== "held") throw new Error(`swap is ${s.stage}`);
       const now = this.cfg.clock.now();
@@ -707,8 +716,11 @@ export class LpEngine {
           clock: this.cfg.clock,
           log: this.cfg.log,
         });
-        const claim = sendUsdc(this.cfg.network, s.taker.core, s.usdc, claimNonce);
-        const presig = presign(this.cfg.coreKey, s.point!, innerDigest(claim, s.escrow!, s.taker.core));
+        // One pre-signature for each nonce of the taker's claim; only one can take the escrow.
+        const presigs = claimNonces(claimNonce).map((n) =>
+          presign(this.cfg.coreKey, s.point!, innerDigest(sendUsdc(this.cfg.network, s.taker.core, s.usdc, n), s.escrow!, s.taker.core)),
+        );
+        const presig = presigs[0]!;
         // The lock's deadline counts from now; the LP signs its terms so it can only be claimed or
         // count against the LP's record when the LP really agreed to it.
         const head = await this.freshHead();
@@ -724,8 +736,8 @@ export class LpEngine {
         const terms = { payer: s.taker.elysium, token: s.token, amount, point, deadline };
         const lockSig = await signTerms(this.cfg.elysium.account as LocalAccount, this.chainId, this.cfg.lock, terms);
         const id = lockId(s.taker.elysium, me, s.token, amount, point, deadline);
-        this.set(s, { stage: "escrowed", escrowKey: undefined, lpPresig: presig, lockSig, lockId: id, deadline: deadline.toString() });
-        return { presig, deadline: deadline.toString(), lockSig };
+        this.set(s, { stage: "escrowed", escrowKey: undefined, lpPresig: presig, lpPresigs: presigs, lockSig, lockId: id, deadline: deadline.toString() });
+        return { presig, presigs, deadline: deadline.toString(), lockSig };
       });
     });
   }
@@ -855,7 +867,8 @@ export class LpEngine {
         const refund = sendUsdc(this.cfg.network, s.taker.core, s.usdc, s.refundNonce);
         const refundSignature = await signInner(this.core, refund, escrow, s.taker.core);
         // The LP leads the claim, so it picks the claim's nonce.
-        const claimNonce = this.cfg.clock.now();
+        // The claim's later tries use the next nonces, kept from the clock for it.
+        const claimNonce = this.cfg.clock.now(CLAIM_NONCES);
         this.set(s, { escrow, point, claimNonce, stage: "escrowed", escrowedAt: this.cfg.clock.now(), client });
         return { refundSignature, claimNonce, payBy: s.escrowedAt! + PAY_WINDOW_MS, presigBy: this.presigBy(s) };
       } finally {
@@ -867,10 +880,11 @@ export class LpEngine {
   private async onPresig(body: unknown) {
     const s = this.swap(body, ["escrowed", "locked"], "toElysium");
     return this.exclusive(s.id, async () => {
-      const presig = field<Hex>(body, "presig", isHex(162));
+      const presigs = field<Hex[]>(body, "presigs", isPresigs);
+      const presig = presigs[0]!;
       if (s.stage === "locked") {
         // The answer to an earlier /presig was lost on the way: the same request gets the same answer.
-        if (s.presig !== presig || !s.deadline) throw new Error("swap is locked");
+        if ((s.presigs ?? [s.presig]).join() !== presigs.join() || !s.deadline) throw new Error("swap is locked");
         return { deadline: s.deadline };
       }
       if (s.stage !== "escrowed") throw new Error(`swap is ${s.stage}`);
@@ -881,9 +895,10 @@ export class LpEngine {
       // Locking commits the LP's funds, so it needs a room.
       return this.withRoom(s.id, async () => {
         if ((s.tries ?? 0) >= 3) throw new Error("too many attempts");
-        const claim = sendUsdc(this.cfg.network, this.core.address, s.usdc, s.claimNonce!);
-        const digest = innerDigest(claim, s.escrow!, this.core.address);
-        if (!verifyPresig(s.taker.key, s.taker.core, s.point!, digest, presig)) throw new Error("pre-signature does not verify");
+        claimNonces(s.claimNonce!).forEach((n, i) => {
+          const digest = innerDigest(sendUsdc(this.cfg.network, this.core.address, s.usdc, n), s.escrow!, this.core.address);
+          if (!verifyPresig(s.taker.key, s.taker.core, s.point!, digest, presigs[i]!)) throw new Error("pre-signature does not verify");
+        });
         await escrowReady(this.cfg.network, s.escrow!, [this.core.address, s.taker.core], s.usdc);
         // Before any gas is spent, so a busy or short LP can be asked again at no cost.
         const short = lapsed ? await this.shortfall(this.ownNeed(s)) : await this.ownShortfall(s);
@@ -903,7 +918,7 @@ export class LpEngine {
         await this.serial(() =>
           approveAndLock(this.cfg.publicClient, this.cfg.elysium, this.cfg.lock, { payee: s.taker.elysium, token: s.token, amount, point, deadline, payeeSig: "0x" }, (approvedAt) => {
             if (approvedAt !== null && approvedAt + MIN_CLAIM_WINDOW > deadline) throw new Error("too late to lock");
-            this.set(s, { presig, lockId: id, deadline: deadline.toString(), stage: "locked" });
+            this.set(s, { presig, presigs, lockId: id, deadline: deadline.toString(), stage: "locked" });
           }),
         );
         this.cfg.log(`swap ${s.id} locked ${amount} for ${s.taker.elysium} until ${deadline}`);
@@ -942,8 +957,10 @@ export class LpEngine {
       if (now < Math.max((s.readyAt ?? 0) + MULTISIG_SETTLE_MS, s.claimAt ?? 0)) return;
       const secret = await revealedSecret(this.cfg.publicClient, this.cfg.lock, s.lockId, BigInt(s.startBlock));
       if (!secret) throw new Error("claimed lock without a secret");
-      const claim = sendUsdc(this.cfg.network, this.core.address, s.usdc, s.claimNonce!);
-      const takerSig = complete(s.presig, secret, innerDigest(claim, s.escrow!, this.core.address), s.taker.core);
+      const presigs = s.presigs ?? [s.presig];
+      const k = (s.claimTry ?? 0) % presigs.length;
+      const claim = sendUsdc(this.cfg.network, this.core.address, s.usdc, claimNonces(s.claimNonce!)[k]!);
+      const takerSig = complete(presigs[k]!, secret, innerDigest(claim, s.escrow!, this.core.address), s.taker.core);
       const own = await signInner(this.core, claim, s.escrow!, this.core.address);
       this.set(s, { stage: "settling" });
       try {
@@ -956,7 +973,8 @@ export class LpEngine {
           signatures: [takerSig, own],
         });
       } catch (e) {
-        if (isWait(e)) this.set(s, { claimAt: now + CLAIM_RETRY_MS });
+        // The next try uses the claim's next nonce: HyperCore holds a refused one back for minutes.
+        if (isWait(e)) this.set(s, { claimAt: now + CLAIM_RETRY_MS, claimTry: k + 1 });
         else if (isRefusal(e) && parseUnits(await withdrawable(this.cfg.network, s.escrow!), 8) >= usdc) {
           this.set(s, { stage: "stuck", note: `claim refused: ${String(e).slice(0, 200)}` });
         }
