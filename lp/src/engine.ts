@@ -96,6 +96,8 @@ export interface LpConfig {
   maxUsdc: string;
   /** Open swaps at once. */
   maxOpen: number;
+  /** Refuse HYPE on Elysium, so the LP holds only USDC there (HYPE pays its gas). */
+  usdcOnly?: boolean;
   stateFile: string;
   log: Log;
 }
@@ -236,6 +238,12 @@ export function lacking(sum: Need, have: { core: bigint; hype: bigint; usdc: big
   }
   if (uses.usdc > 0n && have.usdc < sum.usdc) return "LP lacks USDC on Elysium";
   return null;
+}
+
+/** Why a quote for `token` is refused (lower-case address), or null when the LP swaps it. */
+export function tokenRefusal(token: Address, usdc: Address, usdcOnly: boolean): string | null {
+  if (token === HYPE) return usdcOnly ? "this LP swaps USDC only" : null;
+  return token === usdc.toLowerCase() ? null : "unsupported token";
 }
 
 /** All a swap takes from the LP once it is taken: toCore its escrow's USDC and the claim; toElysium the lock and its refund. */
@@ -547,7 +555,8 @@ export class LpEngine {
   private async quote(body: unknown): Promise<Quote> {
     const dir = field<Direction>(body, "dir", (v) => v === "toCore" || v === "toElysium");
     const token = field<Address>(body, "token", isAddr).toLowerCase() as Address;
-    if (token !== HYPE && token !== this.cfg.usdc.toLowerCase()) throw new Error("unsupported token");
+    const refused = tokenRefusal(token, this.cfg.usdc, this.cfg.usdcOnly ?? false);
+    if (refused) throw new Error(refused);
     const usdc = field<string>(body, "usdc", isAmount);
     if (token !== HYPE && /\.\d{7,}$/.test(usdc)) throw new Error("USDC amounts have at most 6 decimals");
     const u8 = parseUnits(usdc, 8);

@@ -19,6 +19,7 @@ interface FileConfig {
   minUsdc: string;
   maxUsdc: string;
   maxOpen: number;
+  usdcOnly?: boolean;
   stateFile: string;
   host: string;
   port: number;
@@ -53,6 +54,7 @@ async function main() {
     minUsdc: c.minUsdc,
     maxUsdc: c.maxUsdc,
     maxOpen: c.maxOpen,
+    usdcOnly: c.usdcOnly ?? false,
     stateFile: c.stateFile,
     log,
   });
