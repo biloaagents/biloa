@@ -40,7 +40,10 @@ import {
   isAmount,
   isHex,
   isNonce,
+  CLAIM_RETRY_MS,
+  MULTISIG_SETTLE_MS,
   isRefusal,
+  isWait,
   isSig,
   isStandard,
   lockDeadline,
@@ -166,6 +169,10 @@ interface Swap {
   refundAt?: number;
   /** Future nonces this swap's refund used up (probes and submissions). */
   futureNonces?: number;
+  /** toElysium: when the LP saw the escrow converted; its claim is sent MULTISIG_SETTLE_MS later. */
+  readyAt?: number;
+  /** toElysium: HyperCore asked to wait (too recent, or the nonce held back); no claim before this. */
+  claimAt?: number;
   note?: string;
 }
 
@@ -882,7 +889,7 @@ export class LpEngine {
         const short = lapsed ? await this.shortfall(this.ownNeed(s)) : await this.ownShortfall(s);
         if (short) throw new Error(short);
         // Counted from here: refusals for a busy or short LP do not use up the tries.
-        this.set(s, { tries: (s.tries ?? 0) + 1, paid: true });
+        this.set(s, { tries: (s.tries ?? 0) + 1, paid: true, readyAt: this.cfg.clock.now() });
         const head = await this.freshHead();
         const { deadline, endsMs } = lockDeadline(head.timestamp, this.cfg.clock, this.cfg.timing.lockSeconds);
         // After the taker claims, the LP needs claimWindowMs to take the escrow before its refund opens.
@@ -920,6 +927,10 @@ export class LpEngine {
       const usdc = parseUnits(s.usdc, 8);
       if (parseUnits(await withdrawable(this.cfg.network, s.escrow!), 8) < usdc) {
         // Empty after a send of ours (before a restart), or taken back by the taker's refund.
+        // Once the taker's refund can be sent, an empty escrow may be its refund, not the LP's claim.
+        if (s.stage === "settling" && now >= s.refundNonce - DAY_MS) {
+          return this.set(s, { stage: "stuck", note: "escrow empty after the taker's refund opened: the LP's claim or the refund took it" });
+        }
         return this.set(
           s,
           s.stage === "settling"
@@ -927,6 +938,8 @@ export class LpEngine {
             : { stage: "failed", note: "escrow was refunded before the LP's claim" },
         );
       }
+      // A new escrow refuses actions at first, and a refused claim's nonce is held back for minutes.
+      if (now < Math.max((s.readyAt ?? 0) + MULTISIG_SETTLE_MS, s.claimAt ?? 0)) return;
       const secret = await revealedSecret(this.cfg.publicClient, this.cfg.lock, s.lockId, BigInt(s.startBlock));
       if (!secret) throw new Error("claimed lock without a secret");
       const claim = sendUsdc(this.cfg.network, this.core.address, s.usdc, s.claimNonce!);
@@ -943,7 +956,8 @@ export class LpEngine {
           signatures: [takerSig, own],
         });
       } catch (e) {
-        if (isRefusal(e) && parseUnits(await withdrawable(this.cfg.network, s.escrow!), 8) >= usdc) {
+        if (isWait(e)) this.set(s, { claimAt: now + CLAIM_RETRY_MS });
+        else if (isRefusal(e) && parseUnits(await withdrawable(this.cfg.network, s.escrow!), 8) >= usdc) {
           this.set(s, { stage: "stuck", note: `claim refused: ${String(e).slice(0, 200)}` });
         }
         throw e;

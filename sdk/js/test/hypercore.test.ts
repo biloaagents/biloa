@@ -9,6 +9,7 @@ import {
   type Signature,
   assertFreshNonce,
   isRefusal,
+  isWait,
   convertToMultiSig,
   innerDigest,
   multiSig,
@@ -178,10 +179,14 @@ test("only fresh transfer nonces are accepted", () => {
   assert.throws(() => assertFreshNonce(now - 47 * 3_600_000, now), /not fresh/);
 });
 
-test("a new multisig's first seconds are waited out, other refusals are final", () => {
-  const recent = new Error('HyperCore refused: {"status":"err","response":"Multisig conversion too recent"}');
-  assert.equal(isRefusal(recent), false);
-  assert.equal(isRefusal(new Error('HyperCore refused: {"status":"err","response":"Insufficient balance"}')), true);
+test("a new multisig and a held-back nonce are waited out, other refusals are final", () => {
+  const refused = (r: string) => new Error(`HyperCore refused: {"status":"err","response":"${r}"}`);
+  for (const r of ["Multisig conversion too recent", "Invalid nonce: duplicate nonce 1796060912437"]) {
+    assert.equal(isRefusal(refused(r)), true);
+    assert.equal(isWait(refused(r)), true);
+  }
+  assert.equal(isWait(refused("Insufficient balance")), false);
+  assert.equal(isWait(new Error("fetch failed")), false);
   assert.equal(isRefusal(new Error("fetch failed")), false);
 });
 

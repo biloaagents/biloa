@@ -54,15 +54,17 @@ import {
   isUint,
   lockEndsMs,
   openEscrow,
-  TOO_RECENT,
+  CLAIM_RETRY_MS,
+  MULTISIG_SETTLE_MS,
+  isWait,
   submitRefundWhenOpen,
   submitTransfer,
 } from "./swap.js";
 
 export type Send = (path: string, body: unknown) => Promise<unknown>;
 
-/** How long a claim waits out a new escrow multisig before a later run takes over (16 s seen on mainnet). */
-const RECENT_MS = 5 * 60_000;
+/** How long a claim keeps waiting out HyperCore before a later run takes over. */
+const WAIT_LIMIT_MS = 20 * 60_000;
 
 /** Talks to an LP agent. LP refusals come back as { error } and are thrown here. */
 export function lpTransport(
@@ -142,6 +144,8 @@ export interface ToCoreRecord {
   deadline: string;
   fromBlock: string;
   claimSent?: boolean;
+  /** When the taker saw the escrow converted (escrowReady); the claim is sent MULTISIG_SETTLE_MS later. */
+  readyAt?: number;
 }
 
 export interface ToElysiumRecord {
@@ -370,6 +374,7 @@ export async function takeToCore(cfg: TakerConfig, q: Quote, o: { token: Address
   const signer = await termsSigner(await cfg.publicClient.getChainId(), cfg.lock, terms, lockSig);
   if (signer?.toLowerCase() !== q.lp.elysium.toLowerCase()) throw new Error("LP lock signature does not verify");
   await escrowReady(cfg.network, escrow, [q.lp.core, core.address], q.usdc);
+  const readyAt = Date.now();
 
   const head = await freshHead(cfg.publicClient, poke(cfg));
   // The lock must land with the contract's claim window left (with a minute to spare), must not
@@ -391,6 +396,7 @@ export async function takeToCore(cfg: TakerConfig, q: Quote, o: { token: Address
     lockId: lockId(cfg.elysium.account.address, q.lp.elysium, o.token, amount, point, deadline),
     deadline: deadline.toString(),
     fromBlock: head.number.toString(),
+    readyAt,
   };
   let sending = false;
   try {
@@ -452,9 +458,11 @@ export async function finishToCore(cfg: TakerConfig, rec: ToCoreRecord): Promise
   const lpSig = complete(rec.presig, secret, innerDigest(claim, rec.escrow, core.address), rec.lpCore);
   const own = await signInner(core, claim, rec.escrow, core.address);
   const users = [rec.lpCore, core.address];
-  // The claim must land before the LP's refund opens; transport errors and a new escrow's first
-  // seconds are waited out, but a multisig still "too recent" after RECENT_MS is left to a later run.
-  let recentSince = 0;
+  // A new escrow refuses actions at first, and a refused claim's nonce is held back for minutes:
+  // the first send waits until the escrow is settled. Transport errors are tried again at once,
+  // HyperCore's waits every CLAIM_RETRY_MS; past WAIT_LIMIT_MS a later run takes over.
+  await sleep((rec.readyAt ?? Date.now()) + MULTISIG_SETTLE_MS - Date.now());
+  const waitEnd = Date.now() + WAIT_LIMIT_MS;
   for (;;) {
     if (units(await withdrawable(cfg.network, rec.escrow)) < units(rec.usdc)) {
       if (rec.claimSent) {
@@ -470,14 +478,11 @@ export async function finishToCore(cfg: TakerConfig, rec: ToCoreRecord): Promise
       await submitTransfer({ network: cfg.network, leader: core, escrow: rec.escrow, users, action: claim, signatures: [lpSig, own] });
       break;
     } catch (e) {
-      if (isRefusal(e)) throw e;
-      if (!String(e).includes(TOO_RECENT)) recentSince = 0;
-      else {
-        recentSince ||= Date.now();
-        if (Date.now() - recentSince > RECENT_MS) throw e;
-      }
+      const wait = isWait(e);
+      if (isRefusal(e) && !wait) throw e;
+      if (wait && Date.now() > waitEnd) throw e;
       cfg.log(`claim submit: ${String(e).slice(0, 200)}; retrying`);
-      await sleep(3_000);
+      await sleep(wait ? CLAIM_RETRY_MS : 3_000);
     }
   }
   const end = Date.now() + 90_000;

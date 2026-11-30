@@ -217,13 +217,21 @@ export function lockEndsMs(
 }
 
 /**
- * HyperCore refuses a new multisig's actions for a few seconds after its conversion, then takes
- * the same action with the same nonce (mainnet, 30 Nov 2026: accepted 16 s after the conversion).
+ * HyperCore refuses a new multisig's actions for a few seconds after its conversion ("too recent":
+ * refused at 3 s, accepted at 7, 10 and 16 s on mainnet, 30 Nov 2026). The refused nonce is then
+ * refused as a duplicate, re-signed or not, for minutes (still at 10 s, taken again at 646 s). So a
+ * claim from an escrow is first sent MULTISIG_SETTLE_MS after the escrow was seen converted.
  */
-export const TOO_RECENT = "Multisig conversion too recent";
+export const MULTISIG_SETTLE_MS = 60_000;
+/** After a too-recent or duplicate answer, the same claim is sent again this often. */
+export const CLAIM_RETRY_MS = 60_000;
 
-/** True for an error HyperCore itself answered (a refusal), as opposed to a lost connection or a wait. */
-export const isRefusal = (e: unknown) => String(e).startsWith("Error: HyperCore refused") && !String(e).includes(TOO_RECENT);
+/** True for an error HyperCore itself answered (a refusal), as opposed to a lost connection. */
+export const isRefusal = (e: unknown) => String(e).startsWith("Error: HyperCore refused");
+
+/** A refusal that passes: a new multisig, or a nonce HyperCore holds back after such a refusal. */
+export const isWait = (e: unknown) =>
+  isRefusal(e) && (String(e).includes("Multisig conversion too recent") || String(e).includes("Invalid nonce: duplicate nonce"));
 
 /** Submits an escrow transfer as `leader` with every needed inner signature. */
 export async function submitTransfer(o: {
