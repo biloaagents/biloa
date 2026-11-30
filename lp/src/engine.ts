@@ -182,21 +182,36 @@ interface Swap {
   claimAt?: number;
   /** toElysium: which of the claim's nonces is sent next. */
   claimTry?: number;
+  /** toCore: when the LP started funding the escrow (its clock), so later claims count its nonces. */
+  fundedAt?: number;
+  /** toCore: a clock time after the LP's last funding send; unset while funding may still send. */
+  fundedTo?: number;
   note?: string;
 }
 
 const OPEN: Stage[] = ["quoted", "held", "opening", "escrowed", "claimed", "locked", "settling", "refunding"];
 /** Claims are never sent with less than this left before a lock's deadline. */
 const MARGIN = 30n;
-/**
- * Every LP refund uses future nonces (probes and the refund), which stay among the leader's 100
- * highest for a day; once all 100 are future ones, normal nonces are refused. New toCore swaps
- * stop well before that: each open one is counted at its worst case.
- */
-const FUTURE_NONCE_BUDGET = 80;
+/** HyperCore keeps a leader's 100 highest nonces and refuses a new one below all of them. */
+export const LEADER_NONCES = 100;
+/** Current-time nonces of the LP a toCore swap may use: the escrow's funding sends. */
+export const FUND_NONCES = 2;
+const NONCE_MARGIN = 4;
 const PROBES = 4;
 /** Future nonces one refund attempt can use: every probe plus three submissions. */
-const PER_ATTEMPT = PROBES + 3;
+export const PER_ATTEMPT = PROBES + 3;
+/** Refund attempts of a toCore swap before it is left to the operator. */
+export const REFUND_TRIES = 3;
+/**
+ * Every LP refund uses future nonces (probes and the refund); once all 100 of the leader's highest
+ * are future ones, normal nonces are refused. New toCore swaps stop before that, each one that may
+ * still refund counted at its worst case (REFUND_TRIES attempts): four fit.
+ */
+const FUTURE_NONCE_BUDGET = REFUND_TRIES * PER_ATTEMPT * 4;
+/** submitRefundWhenOpen probes from refundNonce + 1 up to 9,990 + PROBES above it. */
+export const PROBE_SPAN_MS = 10_000 + PROBES;
+/** How far a toCore refund nonce may move to stay clear of other refunds' probes; takers allow 120 s. */
+const MAX_NONCE_SHIFT_MS = 60_000;
 /** How long a quote can be taken (a toCore quote held). */
 const QUOTE_LIFE_MS = 60_000;
 /**
@@ -268,6 +283,63 @@ export function setAside(dir: Direction, token: Address, usdc: string, amount: b
   if (dir === "toCore") return { ...NONE, core: parseUnits(usdc, 8), gas: GAS.claim + 2n * GAS.poke };
   const hype = token === HYPE;
   return { ...NONE, hype: hype ? amount : 0n, usdc: hype ? 0n : amount, gas: (hype ? 0n : GAS.approve) + GAS.lock + GAS.refund + 2n * GAS.poke };
+}
+
+/** What claimRoom reads of a swap; refundLeft is the future nonces its refund may still use. */
+export interface NonceUse {
+  id: string;
+  dir: Direction;
+  stage: string;
+  claimNonce?: number;
+  fundedAt?: number;
+  fundedTo?: number;
+  refundNonce?: number;
+  futureNonces?: number;
+  refundLeft?: number;
+}
+
+/**
+ * A toElysium claim's nonces are kept from /escrow until the claim is sent, minutes later. Every
+ * nonce the LP uses above them (escrow funding, later claims, refund nonces, which are a day
+ * ahead) pushes them toward the bottom of the leader's 100 highest, below which HyperCore refuses
+ * them. Returns the fewest nonces any pending claim can still take above it (Infinity with none).
+ */
+export function claimRoom(swaps: NonceUse[]): number {
+  let room = Infinity;
+  for (const s of swaps) {
+    if (s.dir !== "toElysium" || !s.claimNonce || !["escrowed", "locked", "settling"].includes(s.stage)) continue;
+    let later = 0;
+    for (const x of swaps) {
+      if (x.id === s.id) continue;
+      if (x.dir === "toCore") {
+        // Funding still under way may send after the claim's nonces were kept.
+        if (x.fundedAt !== undefined && (x.fundedTo ?? Infinity) > s.claimNonce) later += FUND_NONCES;
+        if ((x.refundNonce ?? 0) + PROBE_SPAN_MS > s.claimNonce) later += (x.futureNonces ?? 0) + (x.refundLeft ?? 0);
+      }
+      // A claim that was never sent (failed, or its lock refunded) used none of its nonces.
+      if (x.dir === "toElysium" && (x.claimNonce ?? 0) > s.claimNonce && !["failed", "refunded"].includes(x.stage)) later += CLAIM_NONCES;
+    }
+    room = Math.min(room, LEADER_NONCES - later);
+  }
+  return room;
+}
+
+/**
+ * A toCore refund nonce more than PROBE_SPAN_MS from every one `taken`, so a refund's probes never
+ * use another's refund nonce; the earliest at or after `want`, or null when it would move too far.
+ */
+export function clearRefundNonce(want: number, taken: number[]): number | null {
+  let n = want;
+  for (let moved = true; moved; ) {
+    moved = false;
+    for (const r of taken) {
+      if (Math.abs(n - r) <= PROBE_SPAN_MS) {
+        n = r + PROBE_SPAN_MS + 1;
+        moved = true;
+      }
+    }
+  }
+  return n - want > MAX_NONCE_SHIFT_MS ? null : n;
 }
 
 export class LpEngine {
@@ -517,17 +589,52 @@ export class LpEngine {
     return lacking(own, have, feeCap);
   }
 
+  /** Future nonces a toCore swap's refund may still use: every attempt left, each at its worst case. */
+  private refundLeft(s: Swap, now: number): number {
+    if (s.dir !== "toCore") return 0;
+    if (s.stage === "held" || s.stage === "quoted") return this.holding(s, now) ? REFUND_TRIES * PER_ATTEMPT : 0;
+    if (s.stage === "opening" || s.stage === "escrowed") return REFUND_TRIES * PER_ATTEMPT;
+    // The attempt under way counts whole, as do the ones after it.
+    if (s.stage === "refunding") return Math.min(REFUND_TRIES, Math.max(0, REFUND_TRIES - (s.tries ?? 0)) + 1) * PER_ATTEMPT;
+    return 0;
+  }
+
+  /** Refund nonces of the other toCore swaps that may refund, or did: their probes must miss a new one. */
+  private refundable(now: number, self: string): number[] {
+    const may = (x: Swap) => (x.stage === "held" ? this.holding(x, now) : ["opening", "escrowed", "refunding", "refunded", "stuck"].includes(x.stage));
+    return [...this.swaps.values()].filter((x) => x.id !== self && x.dir === "toCore" && may(x)).map((x) => x.refundNonce);
+  }
+
+  /** The LP's nonce uses of every swap but `self`. */
+  private nonceUses(now: number, self?: string): NonceUse[] {
+    return [...this.swaps.values()].filter((s) => s.id !== self).map((s) => ({ ...s, refundLeft: this.refundLeft(s, now) }));
+  }
+
   /** Why a new toCore swap from `taker` is refused, or null. `self` is the swap asking, when it already exists. */
   private toCoreRefusal(taker: Address, now: number, self?: string): string | null {
-    const pending = (s: Swap) => (s.stage === "held" || s.stage === "quoted" ? this.holding(s, now) : ["opening", "escrowed", "refunding"].includes(s.stage));
-    const recent = [...this.swaps.values()].filter((s) => s.id !== self && s.dir === "toCore" && ((s.refundAt ?? 0) > now - DAY_MS || pending(s)));
-    // Nonces already used, plus one more attempt for every swap that may still refund (and this one).
-    const used = recent.reduce((n, s) => n + (s.futureNonces ?? 0), 0) + (recent.filter(pending).length + 1) * PER_ATTEMPT;
-    if (used > FUTURE_NONCE_BUDGET) return "LP is not quoting toCore swaps for now";
-    const mine = recent.filter((s) => s.refundAt && s.taker.core.toLowerCase() === taker.toLowerCase()).length;
+    const uses = this.nonceUses(now, self).filter((s) => s.dir === "toCore");
+    // Future nonces stay above the current time until it passes them.
+    const future = uses.reduce((n, s) => n + (now <= s.refundNonce! + PROBE_SPAN_MS ? (s.futureNonces ?? 0) : 0) + s.refundLeft!, 0);
+    if (future + REFUND_TRIES * PER_ATTEMPT > FUTURE_NONCE_BUDGET) return "LP is not quoting toCore swaps for now";
+    const mine = [...this.swaps.values()].filter(
+      (s) => s.id !== self && s.dir === "toCore" && (s.refundAt ?? 0) > now - DAY_MS && s.taker.core.toLowerCase() === taker.toLowerCase(),
+    ).length;
     if (mine >= WALKAWAYS_PER_TAKER) return "too many unfinished swaps from this taker";
-    return null;
+    return this.nonceRefusal("toCore", now, self);
   }
+
+  /**
+   * Why a swap that would use more of the LP's nonces must wait: with it counted at its worst case,
+   * every pending claim, a new one too, must keep NONCE_MARGIN of room.
+   */
+  private nonceRefusal(dir: Direction, now: number, self?: string): string | null {
+    const added: NonceUse =
+      dir === "toCore"
+        ? { id: "", dir, stage: "opening", fundedAt: now, refundNonce: now + DAY_MS, refundLeft: REFUND_TRIES * PER_ATTEMPT }
+        : { id: "", dir, stage: "escrowed", claimNonce: now };
+    return claimRoom([...this.nonceUses(now, self), added]) < NONCE_MARGIN ? "LP is busy" : null;
+  }
+
 
   /** Runs the taking of a quote while holding a room for it; only maxOpen swaps are open at once. */
   private async withRoom<T>(id: string, fn: () => Promise<T>): Promise<T> {
@@ -584,7 +691,7 @@ export class LpEngine {
     const all = [...this.swaps.values()];
     if (this.rooms() >= this.cfg.maxOpen) throw new Error("LP is busy");
     if (all.filter((s) => s.stage === "quoted" && s.expiresAt > now).length >= MAX_QUOTED) throw new Error("LP is busy");
-    const refusal = dir === "toCore" ? this.toCoreRefusal(taker.core, now) : null;
+    const refusal = dir === "toCore" ? this.toCoreRefusal(taker.core, now) : this.nonceRefusal(dir, now);
     if (refusal) throw new Error(refusal);
 
     // toCore: the taker's activation leaves ACTIVATION_DUST in the escrow, so the LP funds the rest.
@@ -615,6 +722,10 @@ export class LpEngine {
       s.point = pointOf(secret);
       s.escrowKey = generatePrivateKey();
       s.escrow = privateKeyToAccount(s.escrowKey).address;
+      // Chosen with no await before it is kept, so two quotes cannot pick the same one.
+      const clear = clearRefundNonce(s.refundNonce, this.refundable(now, s.id));
+      if (clear === null) throw new Error("LP is busy");
+      s.refundNonce = clear;
     }
     this.swaps.set(s.id, s);
     this.save();
@@ -657,6 +768,8 @@ export class LpEngine {
         if (refusal) throw new Error(refusal);
         const short = await this.shortfall(this.ownNeed(s));
         if (short) throw new Error(short);
+        // Another swap held since this quote may have a refund nonce too close; checked before the taker pays.
+        if (clearRefundNonce(s.refundNonce, this.refundable(this.cfg.clock.now(), s.id)) !== s.refundNonce) throw new Error("LP is busy");
         this.set(s, { stage: "held", client, heldAt: this.cfg.clock.now() });
       } finally {
         this.asking.delete(s.id);
@@ -705,8 +818,11 @@ export class LpEngine {
         if (await multiSigSigners(this.cfg.network, s.escrow!)) throw new Error("escrow already exists");
         const short = lapsed ? await this.shortfall(this.ownNeed(s)) : await this.ownShortfall(s);
         if (short) throw new Error(short);
+        const busy = this.nonceRefusal("toCore", this.cfg.clock.now(), s.id);
+        if (busy) throw new Error(busy);
+        if (clearRefundNonce(s.refundNonce, this.refundable(this.cfg.clock.now(), s.id)) !== s.refundNonce) throw new Error("LP is busy");
         // Saved before any USDC moves: without it the escrow could not come back.
-        this.set(s, { refundSig: sig, claimNonce, stage: "opening", paid: true });
+        this.set(s, { refundSig: sig, claimNonce, stage: "opening", paid: true, fundedAt: this.cfg.clock.now() });
         await openEscrow({
           network: this.cfg.network,
           funder: this.core,
@@ -716,6 +832,7 @@ export class LpEngine {
           clock: this.cfg.clock,
           log: this.cfg.log,
         });
+        this.set(s, { fundedTo: this.cfg.clock.now() });
         // One pre-signature for each nonce of the taker's claim; only one can take the escrow.
         const presigs = claimNonces(claimNonce).map((n) =>
           presign(this.cfg.coreKey, s.point!, innerDigest(sendUsdc(this.cfg.network, s.taker.core, s.usdc, n), s.escrow!, s.taker.core)),
@@ -778,7 +895,8 @@ export class LpEngine {
     if (s.stage === "opening") {
       // A restart or a failure while funding: nothing was pre-signed, so an unconverted escrow
       // comes back at once; a converted one waits for its refund.
-      this.set(s, { secret: undefined });
+      // Funding is not running now, so its sends are all behind this time.
+      this.set(s, { secret: undefined, fundedTo: s.fundedTo ?? this.cfg.clock.now() });
       if (await multiSigSigners(this.cfg.network, s.escrow!)) return this.set(s, { stage: "escrowed", escrowKey: undefined, tries: 0 });
       if ((s.tries ?? 0) >= 5) return this.set(s, { stage: "stuck", note: "could not return the unconverted escrow" });
       this.set(s, { tries: (s.tries ?? 0) + 1 });
@@ -811,7 +929,7 @@ export class LpEngine {
     // Not paid: take the escrow back once the refund nonce is valid.
     if (now < s.refundNonce - DAY_MS) return;
     if (left < parseUnits(s.usdc, 8)) return this.set(s, { stage: "refunded", secret: undefined });
-    if ((s.tries ?? 0) >= 3) return this.set(s, { stage: "stuck", note: "refund failed three times" });
+    if ((s.tries ?? 0) >= REFUND_TRIES) return this.set(s, { stage: "stuck", note: "refund failed three times" });
     this.set(s, { stage: "refunding", refundAt: s.refundAt ?? now, tries: (s.tries ?? 0) + 1 });
     const spent = () => this.set(s, { futureNonces: (s.futureNonces ?? 0) + 1 });
     const escrow = s.escrow!;
@@ -866,6 +984,9 @@ export class LpEngine {
         if (short) throw new Error(short);
         const refund = sendUsdc(this.cfg.network, s.taker.core, s.usdc, s.refundNonce);
         const refundSignature = await signInner(this.core, refund, escrow, s.taker.core);
+        // Checked and kept with no await between, so two swaps cannot both pass on the same room.
+        const busy = this.nonceRefusal("toElysium", this.cfg.clock.now(), s.id);
+        if (busy) throw new Error(busy);
         // The LP leads the claim, so it picks the claim's nonce.
         // The claim's later tries use the next nonces, kept from the clock for it.
         const claimNonce = this.cfg.clock.now(CLAIM_NONCES);
