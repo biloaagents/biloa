@@ -1,9 +1,9 @@
 // Several swaps at once: the test taker (T) runs a swap in each direction at the same time with the
 // LP (P), found through BiloaRegistry. The toCore escrow is funded while the toElysium claim's
 // nonces are kept, the case the LP's nonce count guards. P first sends T what it lacks for the
-// two swaps. Nothing moves until the operator types "yes". The run passes when both swaps were
-// open at the LP together, the LP funded the toCore escrow while the toElysium claim's nonces were
-// kept and the claim not yet sent, both swaps are done, and T's balances moved by exactly their amounts.
+// two swaps. Nothing moves until the operator types "yes". The run passes when both swaps are
+// done, T's balances moved by exactly their amounts, and the LP's own state shows it funded the
+// toCore escrow while the toElysium claim's nonces were kept and before it could send that claim.
 import { createInterface } from "node:readline/promises";
 import { existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import {
@@ -11,6 +11,7 @@ import {
   Clock,
   LOCK_ABI,
   LockState,
+  MULTISIG_SETTLE_MS,
   NEW_ACCOUNT_FEE,
   type SwapOrder,
   type TakerConfig,
@@ -41,6 +42,7 @@ const DIRS: Dir[] = ["toElysium", "toCore"];
 const SWAP = "10";
 const JOURNAL = `${DIR}/parallel-journal.json`;
 const STATE = `${DIR}/parallel-state.json`;
+const LP_STATE = "/var/lib/private/biloa-lp/lp-state.json";
 const FINAL = ["done", "refunded", "abandoned", "lost", "unconfirmed"];
 const u8 = (v: string) => parseUnits(v, 8);
 /** What each swap takes from T on HyperCore (the escrow with its account fee, or the activation) and gives it there. */
@@ -55,16 +57,10 @@ const RETRY_MS = 5_000;
 const RETRIES = 24;
 const ENDPOINT_ABI = [{ type: "function", name: "endpointOf", stateMutability: "view", inputs: [{ type: "address" }], outputs: [{ type: "string" }] }] as const;
 
-/**
- * T's balances before the swaps (8 and 6 decimals), set before T can pay anything; whether the two
- * ran together; and whether the LP took the toCore /refund (it funds the escrow then) only after it
- * answered the toElysium /escrow (it keeps the claim's nonces before answering).
- */
+/** T's balances before the swaps (8 and 6 decimals), set before T can pay anything. */
 interface State {
   core0?: string;
   usdc0?: string;
-  together?: boolean;
-  fundedAfterClaim?: boolean;
 }
 const loadState = (): State => (existsSync(STATE) ? (JSON.parse(readFileSync(STATE, "utf8")) as State) : {});
 function saveState(s: State) {
@@ -90,55 +86,15 @@ async function main() {
   const coreOf = (a: Address) => heldUsdc(NET, a);
   const endpoint = await ely.readContract({ address: d.registry, abi: ENDPOINT_ABI, functionName: "endpointOf", args: [p] });
   if (!endpoint) fail("the LP is not listed in the registry");
-  let busy = 0;
-  // Set when a /refund that may have been taken went out before the toElysium claim's nonces were kept.
-  let early = false;
-  // Set just before T sends its toElysium lock claim, which reveals the secret.
-  let claimSent = false;
-  const wallet = new Proxy(T.wallet!, {
-    get(target, prop, receiver) {
-      const v = Reflect.get(target, prop, receiver) as unknown;
-      if (prop !== "writeContract") return v;
-      return (args: { address: Address; functionName: string }) => {
-        if (args.functionName === "claim" && same(args.address, d.lock)) claimSent = true;
-        return (v as (a: unknown) => unknown).call(target, args);
-      };
-    },
-  });
-  const lp = lpTransport(endpoint);
   const cfg: TakerConfig = {
     network: NET,
     coreKey: keyOf("taker"),
-    elysium: wallet,
+    elysium: T.wallet!,
     publicClient: ely,
     lock: d.lock,
     clock,
-    send: async (path, body) => {
-      if (path !== "/refund") return lp(path, body);
-      // T saves the toElysium record only after the LP answered /escrow.
-      const after = records().some((r) => r.dir === "toElysium");
-      let res: unknown;
-      try {
-        res = await lp(path, body);
-      } catch (e) {
-        // Only a refusal proves the LP funded nothing; a lost answer may have been taken.
-        if (!after && !String((e as Error).message ?? e).startsWith("LP refused")) early = true;
-        throw e;
-      }
-      if (!after) early = true;
-      else if (!early && !state.fundedAfterClaim) {
-        // The LP's claim needs the secret T reveals only by sending its lock claim: none sent yet,
-        // after the funding, shows the LP's claim was still to be sent.
-        if (!claimSent) {
-          state.fundedAfterClaim = true;
-          saveState(state);
-          say("FUNDED_AFTER_CLAIM the LP funded the toCore escrow while the toElysium claim's nonces were kept and the claim not yet sent");
-        } else say("FUNDED_LATE T had already sent its toElysium lock claim when the LP funded the toCore escrow");
-      }
-      return res;
-    },
+    send: lpTransport(endpoint),
     log: (m: string) => {
-      if (m.includes("LP is busy")) busy++;
       say(`  ${m.replace(/https?:\/\/\S+/g, "[url]").slice(0, 300)}`);
     },
     journal: JOURNAL,
@@ -245,15 +201,6 @@ async function main() {
     // Marked before T can pay anything, with T's balances, so a stopped run can prove what was paid.
     Object.assign(state, { core0: core0.toString(), usdc0: usdc0.toString() });
     saveState(state);
-    // Both open at the LP together: both recorded by T while neither has ended.
-    const watch = setInterval(() => {
-      const open = records().filter((r) => !FINAL.includes(r.stage));
-      if (open.length === 2 && !state.together) {
-        state.together = true;
-        saveState(state);
-        say("TOGETHER both swaps are open at the LP at once");
-      }
-    }, 500);
     const one = async (dir: Dir) => {
       const order: SwapOrder =
         dir === "toElysium" ? { dir, token: ELYSIUM_USDC, usdc: SWAP, minNet: MIN_NET } : { dir, token: ELYSIUM_USDC, usdc: SWAP, maxAmount: MAX_AMOUNT };
@@ -276,7 +223,6 @@ async function main() {
       }
     };
     const results = await Promise.allSettled(DIRS.map(one));
-    clearInterval(watch);
     const failed = results.flatMap((r) => (r.status === "rejected" ? [String((r.reason as Error).message ?? r.reason)] : []));
     if (failed.length) fail(failed.join("; "));
   }
@@ -323,8 +269,19 @@ async function main() {
     if (Date.now() > end) fail(`the LP has not taken the toElysium escrow ${te.escrow} after 5 minutes`);
   }
   say(`ESCROW_OK the LP took the toElysium escrow ${te.escrow}`);
-  if (!state.together) fail(`the two swaps were never open at the LP at once (the LP said busy ${busy} times)`);
-  if (!state.fundedAfterClaim) fail("the LP did not fund the toCore escrow while the toElysium claim was pending; the case was not run");
+
+  // --- the LP's own state (its clock, ms): it kept the toElysium claim's nonces, then funded the
+  // toCore escrow, and finished before the claim could be sent (never before readyAt + settle) ---
+  step = "LP state";
+  const lpSwaps = JSON.parse(readFileSync(LP_STATE, "utf8")) as { id: string; stage: string; claimNonce?: number; readyAt?: number; fundedAt?: number; fundedTo?: number }[];
+  const lpE = lpSwaps.find((s) => s.id === te.id);
+  const lpC = lpSwaps.find((s) => s.id === tc.id);
+  if (!lpE?.claimNonce || !lpE.readyAt || !lpC?.fundedAt || !lpC.fundedTo) fail("the LP's state lacks the two swaps' nonce times");
+  if (lpE.stage !== "done") fail(`the LP holds the toElysium swap at ${lpE.stage}, not done`);
+  const claimFrom = lpE.readyAt + MULTISIG_SETTLE_MS;
+  say(`LP_TIMES toElysium claim nonces kept at ${lpE.claimNonce}, toCore funded from ${lpC.fundedAt} to ${lpC.fundedTo}, toElysium claim sendable from ${claimFrom}`);
+  if (!(lpE.claimNonce < lpC.fundedAt && lpC.fundedTo < claimFrom)) fail("the LP did not fund the toCore escrow while the toElysium claim was pending; the case was not run");
+  say(`OVERLAP_OK the LP funded the toCore escrow ${lpC.fundedAt - lpE.claimNonce} ms after keeping the claim's nonces, and its claim then went through`);
   say("BILOA_PARALLEL_OK");
   process.exitCode = 0;
 }
