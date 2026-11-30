@@ -1,0 +1,20 @@
+{
+ "chainId": 99901,
+ "lockVersion": 2,
+ "lock": "0xB0cE75b7485674dA15f331247CBb388529638Fa2",
+ "registry": "0x34e1a121f8a9FbfBCb0516E580dd76aC6c46e1dA",
+ "usdc": "0xb47c4C8F73F009CC0C0d3f92B388d13E293F0B65",
+ "feeRecipient": "0xCd270Fc54539265414E11E34137ec7F51AA1Cd94",
+ "maxUsdc": "1000000000",
+ "maxHype": "15000000000000000000",
+ "hypeMid": "65.223",
+ "deployer": "0x763Dae7a97B15cb698B33022f4D848Ba3022Cf9C",
+ "txs": {
+  "BiloaLock": "0x34cc692064045e2698001b24e5af871296b40436bc46a64bde6aeef37c469c8a",
+  "BiloaRegistry": "0xcd12b960e5c89bea5ae23f4bc598a6cdac1cbc77c8736c2d1d0017717b4391e6"
+ },
+ "blocks": {
+  "BiloaLock": "13809942",
+  "BiloaRegistry": "13809947"
+ }
+}
