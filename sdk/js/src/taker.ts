@@ -54,11 +54,15 @@ import {
   isUint,
   lockEndsMs,
   openEscrow,
+  TOO_RECENT,
   submitRefundWhenOpen,
   submitTransfer,
 } from "./swap.js";
 
 export type Send = (path: string, body: unknown) => Promise<unknown>;
+
+/** How long a claim waits out a new escrow multisig before a later run takes over (16 s seen on mainnet). */
+const RECENT_MS = 5 * 60_000;
 
 /** Talks to an LP agent. LP refusals come back as { error } and are thrown here. */
 export function lpTransport(
@@ -448,7 +452,9 @@ export async function finishToCore(cfg: TakerConfig, rec: ToCoreRecord): Promise
   const lpSig = complete(rec.presig, secret, innerDigest(claim, rec.escrow, core.address), rec.lpCore);
   const own = await signInner(core, claim, rec.escrow, core.address);
   const users = [rec.lpCore, core.address];
-  // The claim must land before the LP's refund opens; only transport errors are retried.
+  // The claim must land before the LP's refund opens; transport errors and a new escrow's first
+  // seconds are waited out, but a multisig still "too recent" after RECENT_MS is left to a later run.
+  let recentSince = 0;
   for (;;) {
     if (units(await withdrawable(cfg.network, rec.escrow)) < units(rec.usdc)) {
       if (rec.claimSent) {
@@ -465,6 +471,11 @@ export async function finishToCore(cfg: TakerConfig, rec: ToCoreRecord): Promise
       break;
     } catch (e) {
       if (isRefusal(e)) throw e;
+      if (!String(e).includes(TOO_RECENT)) recentSince = 0;
+      else {
+        recentSince ||= Date.now();
+        if (Date.now() - recentSince > RECENT_MS) throw e;
+      }
       cfg.log(`claim submit: ${String(e).slice(0, 200)}; retrying`);
       await sleep(3_000);
     }

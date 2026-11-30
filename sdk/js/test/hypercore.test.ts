@@ -8,6 +8,7 @@ import {
   type Network,
   type Signature,
   assertFreshNonce,
+  isRefusal,
   convertToMultiSig,
   innerDigest,
   multiSig,
@@ -175,6 +176,13 @@ test("only fresh transfer nonces are accepted", () => {
   assert.throws(() => assertFreshNonce(now - 11 * 60_000, now), /not fresh/);
   assert.throws(() => assertFreshNonce(now + 2 * 60_000, now), /not fresh/);
   assert.throws(() => assertFreshNonce(now - 47 * 3_600_000, now), /not fresh/);
+});
+
+test("a new multisig's first seconds are waited out, other refusals are final", () => {
+  const recent = new Error('HyperCore refused: {"status":"err","response":"Multisig conversion too recent"}');
+  assert.equal(isRefusal(recent), false);
+  assert.equal(isRefusal(new Error('HyperCore refused: {"status":"err","response":"Insufficient balance"}')), true);
+  assert.equal(isRefusal(new Error("fetch failed")), false);
 });
 
 test("the exchange's nonce bound is read only from a matching refusal", () => {

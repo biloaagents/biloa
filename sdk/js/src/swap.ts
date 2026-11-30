@@ -216,8 +216,14 @@ export function lockEndsMs(
   return Number(deadline) * 1000 + Math.max(0, -ahead);
 }
 
-/** True for an error HyperCore itself answered (a refusal), as opposed to a lost connection. */
-export const isRefusal = (e: unknown) => String(e).startsWith("Error: HyperCore refused");
+/**
+ * HyperCore refuses a new multisig's actions for a few seconds after its conversion, then takes
+ * the same action with the same nonce (mainnet, 30 Nov 2026: accepted 16 s after the conversion).
+ */
+export const TOO_RECENT = "Multisig conversion too recent";
+
+/** True for an error HyperCore itself answered (a refusal), as opposed to a lost connection or a wait. */
+export const isRefusal = (e: unknown) => String(e).startsWith("Error: HyperCore refused") && !String(e).includes(TOO_RECENT);
 
 /** Submits an escrow transfer as `leader` with every needed inner signature. */
 export async function submitTransfer(o: {
