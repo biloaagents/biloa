@@ -9,3 +9,5 @@ lp/node_modules/
 lp/dist/
 e2e/node_modules/
 e2e/dist/
+ops/node_modules/
+ops/dist/
