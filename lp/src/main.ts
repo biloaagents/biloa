@@ -62,6 +62,9 @@ async function main() {
   if (!c.endpoint !== !c.registry) throw new Error("endpoint and registry go together");
   if (c.endpoint && c.registry) {
     const endpoint = checkEndpoint(c.endpoint).toString();
+    // Takers refuse a registry bound to another lock, so a listing there would never be used.
+    const bound = await publicClient.readContract({ address: c.registry, abi: REGISTRY_ABI, functionName: "lock" });
+    if (bound.toLowerCase() !== c.lock.toLowerCase()) throw new Error(`registry ${c.registry} is bound to ${bound}, not this LP's lock`);
     const listed = await publicClient.readContract({ address: c.registry, abi: REGISTRY_ABI, functionName: "endpointOf", args: [elysium.account.address] });
     if (listed !== endpoint) {
       const hash = await elysium.writeContract({ address: c.registry, abi: REGISTRY_ABI, functionName: "register", args: [endpoint] });

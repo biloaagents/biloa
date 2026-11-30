@@ -88,7 +88,7 @@ export async function findOffers(
   order: SwapOrder,
   { registry, recentSeconds = 7n * DAY, maxListed = 200n, windowMs = 8_000, parallel = 16, wrap }: PickOptions,
 ): Promise<{ offers: Offer[]; refused: Refusal[] }> {
-  const listed = await listLps(cfg.publicClient, registry, { max: maxListed });
+  const listed = await listLps(cfg.publicClient, registry, { max: maxListed, lock: cfg.lock });
   const block = await cfg.publicClient.getBlock();
   const now = block.timestamp;
   const records: LpRecord[] = [];

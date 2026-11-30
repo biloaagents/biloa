@@ -112,7 +112,7 @@ before(async () => {
   lock = await deploy(artifact("BiloaLock"), [{ type: "constructor", inputs: [
     { type: "address" }, { type: "address" }, { type: "uint256" }, { type: "uint256" },
   ] }], [USDC, fee, 1_000_000_000n, parseEther("30")]);
-  registry = await deploy(artifact("BiloaRegistry"), [], []);
+  registry = await deploy(artifact("BiloaRegistry"), [{ type: "constructor", inputs: [{ type: "address" }] }], [lock]);
 });
 
 after(() => {
@@ -218,6 +218,10 @@ test("listLps reads every registered LP", async () => {
   assert.deepEqual(listed.map((x) => [x.lp.toLowerCase(), x.endpoint.href]), want); // the private endpoint is dropped
   assert.equal((await listLps(pub, registry, { pageSize: 2n, max: 1n })).length, 1);
   await assert.rejects(listLps(pub, registry, { pageSize: 0n }), /pageSize/);
+  // The registry names its lock; a taker using another lock refuses the list.
+  assert.equal((await pub.readContract({ address: registry, abi: REGISTRY_ABI, functionName: "lock" })).toLowerCase(), lock.toLowerCase());
+  assert.equal((await listLps(pub, registry, { lock })).length, 2);
+  await assert.rejects(listLps(pub, registry, { lock: USDC }), /another lock/);
 });
 
 async function signedLockHype(amount: bigint, secret: Hex, seconds: bigint, sign = true) {

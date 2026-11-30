@@ -88,6 +88,8 @@ async function main() {
     [{ type: "address" }, { type: "address" }, { type: "uint256" }, { type: "uint256" }],
     [...args],
   );
+  // The registry is bound to this lock, which is deployed first.
+  const regArgs = encodeAbiParameters([{ type: "address" }], [lock]);
 
   // --- what goes out, and the operator's yes before anything is sent ---
   step = "plan";
@@ -100,7 +102,7 @@ async function main() {
     say(`PLAN deploy ${todo.join(" and ")} from D ${D} (holds ${formatEther(await ely.getBalance({ address: D }))} HYPE)`);
     say(`PLAN BiloaLock at ${lock}${lockLive ? " (already deployed and checked on chain)" : ""}: USDC ${ELYSIUM_USDC}, fee recipient ${FEE_RECIPIENT} (fixed for good), fee 3 bps`);
     say(`PLAN caps per swap: ${MAX_USDC / 10n ** 6n} USDC and ${formatEther(maxHype)} HYPE (1,000 USDC at the HyperCore mid ${hypeMid})`);
-    say(`PLAN BiloaRegistry at ${registry}`);
+    say(`PLAN BiloaRegistry at ${registry}, bound to the lock`);
     if (!process.stdin.isTTY) fail("run this from a terminal: the stage asks before it deploys");
     const rl = createInterface({ input: process.stdin });
     say("CONFIRM type yes and press Enter to deploy; anything else stops here");
@@ -139,7 +141,7 @@ async function main() {
   });
   for (const [name, at, n, data] of [
     ["BiloaLock", lock, 0, (lockArt.bytecode.object + lockArgs.slice(2)) as Hex],
-    ["BiloaRegistry", registry, 1, regArt.bytecode.object],
+    ["BiloaRegistry", registry, 1, (regArt.bytecode.object + regArgs.slice(2)) as Hex],
   ] as const) {
     if ((await code(at)) !== "0x") continue;
     step = `deploy ${name}`;
@@ -160,6 +162,8 @@ async function main() {
   const fee = await checkLock();
   if ((await read<bigint>("maxHype")) !== maxHype) fail("lock HYPE cap differs from the plan");
   if (!sameCode(await code(registry), regArt)) fail(`code at ${registry} is not this build of BiloaRegistry`);
+  const bound = await ely.readContract({ address: registry, abi: REGISTRY_ABI, functionName: "lock" });
+  if (bound.toLowerCase() !== lock.toLowerCase()) fail(`registry ${registry} is bound to ${bound}, not the lock`);
   if ((await ely.readContract({ address: registry, abi: REGISTRY_ABI, functionName: "count" })) !== 0n) say("NOTE the registry already lists LPs");
   say(`CODE_OK BiloaLock ${lock} and BiloaRegistry ${registry} match the build; fee recipient ${fee}, caps ${MAX_USDC / 10n ** 6n} USDC and ${formatEther(maxHype)} HYPE`);
 
@@ -169,7 +173,7 @@ async function main() {
   writeFileSync(RECORD, final, { mode: 0o600 });
   mkdirSync(dirname(PUBLIC_RECORD), { recursive: true });
   writeFileSync(PUBLIC_RECORD, final, { mode: 0o644 });
-  writeFileSync(`${DIR}/verify.txt`, `${lock} ${lockArgs}\n${registry}\n`, { mode: 0o600 });
+  writeFileSync(`${DIR}/verify.txt`, `${lock} ${lockArgs}\n${registry} ${regArgs}\n`, { mode: 0o600 });
   say("BILOA_DEPLOY_OK");
   process.exitCode = 0;
 }

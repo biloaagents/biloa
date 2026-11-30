@@ -57,6 +57,7 @@ export const REGISTRY_ABI = parseAbi([
   "function count() view returns (uint256)",
   "function list(uint256 start, uint256 limit) view returns (address[] lps, string[] endpoints)",
   "function endpointOf(address lp) view returns (string)",
+  "function lock() view returns (address)",
 ]);
 
 export const HYPE = "0x0000000000000000000000000000000000000000" as const;
@@ -315,15 +316,20 @@ export async function revealedSecret(client: PublicClient, lock: Address, id: He
 
 /**
  * Registered LPs with a usable endpoint, read at one block so pages cannot shift between calls.
- * Anyone can register, so entries past `max` are ignored and unsafe endpoints are dropped.
+ * Anyone can register, so entries past `max` are ignored and unsafe endpoints are dropped. With
+ * `lock`, a registry that lists LPs for another lock is refused.
  */
 export async function listLps(
   client: PublicClient,
   registry: Address,
-  { pageSize = 100n, max = 1000n }: { pageSize?: bigint; max?: bigint } = {},
+  { pageSize = 100n, max = 1000n, lock }: { pageSize?: bigint; max?: bigint; lock?: Address } = {},
 ): Promise<{ lp: Address; endpoint: URL }[]> {
   if (pageSize <= 0n) throw new Error("pageSize must be positive");
   const blockNumber = await client.getBlockNumber({ cacheTime: 0 });
+  if (lock) {
+    const bound = await client.readContract({ address: registry, abi: REGISTRY_ABI, functionName: "lock", blockNumber });
+    if (bound.toLowerCase() !== lock.toLowerCase()) throw new Error(`registry ${registry} lists LPs for another lock (${bound})`);
+  }
   const count = await client.readContract({ address: registry, abi: REGISTRY_ABI, functionName: "count", blockNumber });
   const total = count < max ? count : max;
   const out: { lp: Address; endpoint: URL }[] = [];

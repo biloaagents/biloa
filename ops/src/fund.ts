@@ -251,7 +251,9 @@ async function main() {
     (await ely.publicClient.estimateGas({
       account: D,
       data: encodeDeployData({ abi: lock.abi, bytecode: lock.bytecode, args: [ELYSIUM_USDC, FEE_RECIPIENT, 1000n * 10n ** 6n, 15n * 10n ** 18n] }),
-    })) + (await ely.publicClient.estimateGas({ account: D, data: registry.bytecode }));
+    })) +
+    // The registry checks its lock has code; USDC stands in for the lock not deployed yet (same gas).
+    (await ely.publicClient.estimateGas({ account: D, data: encodeDeployData({ abi: registry.abi, bytecode: registry.bytecode, args: [ELYSIUM_USDC] }) }));
   const D_GAS = (deployGas * 3n) / 2n;
   const wantHype = { lp: max(P_GAS * elyFee, FLOOR.lp), deployer: max(D_GAS * elyFee, FLOOR.deployer), taker: max(T_GAS * elyFee, FLOOR.taker) };
   const [hP, hD, hT] = [await elyHype(P.address), await elyHype(D), await elyHype(T.address)];

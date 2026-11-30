@@ -52,7 +52,8 @@ async function main() {
       (await read<bigint>("maxHype")).toString() === d.maxHype &&
       (await read<bigint>("FEE_BPS")) === 3n &&
       (await publicClient.readContract({ address: d.lock, abi: LOCK_ABI, functionName: "MIN_CLAIM_WINDOW" })) === 120n &&
-      typeof (await publicClient.readContract({ address: d.registry, abi: REGISTRY_ABI, functionName: "count" })) === "bigint";
+      (await publicClient.readContract({ address: d.registry, abi: REGISTRY_ABI, functionName: "lock" }).catch(() => "none")).toLowerCase() ===
+        d.lock.toLowerCase();
     if (!ok) fail(`${path} does not match the chain; inspect it by hand`);
     say(`DEPLOYMENT_OK lock ${d.lock} registry ${d.registry} (deployed before)`);
     return;
@@ -71,7 +72,7 @@ async function main() {
   const lockTx = await wallet.deployContract({ abi: lockArt.abi, bytecode: lockArt.bytecode, args: [USDC, FEE_RECIPIENT, maxUsdc, maxHype] });
   const lockRc = await publicClient.waitForTransactionReceipt({ hash: lockTx });
   if (lockRc.status !== "success" || !lockRc.contractAddress) fail("BiloaLock deploy failed");
-  const regTx = await wallet.deployContract({ abi: regArt.abi, bytecode: regArt.bytecode, args: [] });
+  const regTx = await wallet.deployContract({ abi: regArt.abi, bytecode: regArt.bytecode, args: [lockRc.contractAddress] });
   const regRc = await publicClient.waitForTransactionReceipt({ hash: regTx });
   if (regRc.status !== "success" || !regRc.contractAddress) fail("BiloaRegistry deploy failed");
 

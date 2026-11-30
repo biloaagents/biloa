@@ -2,11 +2,14 @@
 pragma solidity 0.8.30;
 
 import {Test} from "forge-std/Test.sol";
+import {BiloaLock} from "../src/BiloaLock.sol";
 import {BiloaRegistry} from "../src/BiloaRegistry.sol";
 
 contract BiloaRegistryTest is Test {
     uint256 constant FORK_BLOCK = 11_506_000;
+    address constant USDC = 0xb47c4C8F73F009CC0C0d3f92B388d13E293F0B65;
 
+    BiloaLock lock;
     BiloaRegistry reg;
     address a = makeAddr("a");
     address b = makeAddr("b");
@@ -17,7 +20,14 @@ contract BiloaRegistryTest is Test {
 
     function setUp() public {
         vm.createSelectFork("elysium", FORK_BLOCK);
-        reg = new BiloaRegistry();
+        lock = new BiloaLock(USDC, makeAddr("fee"), 1_000e6, 15 ether);
+        reg = new BiloaRegistry(address(lock));
+    }
+
+    function test_BoundToLock() public {
+        assertEq(reg.lock(), address(lock));
+        vm.expectRevert(BiloaRegistry.BadLock.selector);
+        new BiloaRegistry(makeAddr("no code"));
     }
 
     function _reg(address lp, string memory url) internal {

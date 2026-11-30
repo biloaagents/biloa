@@ -2,10 +2,14 @@
 pragma solidity 0.8.30;
 
 /// @title BiloaRegistry
-/// @notice Public list of LP agents and their quote endpoints. Holds no funds and has no owner;
-/// each LP manages only its own entry. Takers rank LPs by their BiloaLock record, not by this list.
+/// @notice Public list of LP agents and their quote endpoints for one BiloaLock. Holds no funds and
+/// has no owner; each LP manages only its own entry. Takers rank LPs by their record in that lock,
+/// not by this list, and check the list belongs to the lock they use.
 contract BiloaRegistry {
     uint256 public constant MAX_ENDPOINT = 256;
+
+    /// @notice The BiloaLock whose LPs this registry lists.
+    address public immutable lock;
 
     mapping(address lp => string) public endpointOf;
     address[] private _lps;
@@ -15,7 +19,13 @@ contract BiloaRegistry {
     event Unregistered(address indexed lp);
 
     error BadEndpoint();
+    error BadLock();
     error NotRegistered();
+
+    constructor(address lock_) {
+        if (lock_.code.length == 0) revert BadLock();
+        lock = lock_;
+    }
 
     /// @notice Adds the caller or replaces its endpoint.
     function register(string calldata endpoint) external {
