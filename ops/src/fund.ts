@@ -66,9 +66,12 @@ import {
 const REPO = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
 
 /** Targets (decided 30 Nov 2026): about half the capital on Elysium, a little for T's test swaps. */
-const P_ELYSIUM_USDC = parseUnits("235", 6);
 const T_ELYSIUM_USDC = parseUnits("10", 6);
 const T_CORE_USDC = parseUnits("10", 8);
+/** Set aside before the capital is halved: T's USDC on both sides, two activation fees and the HYPE budget. */
+const RESERVE_USDC = parseUnits("52", 6);
+/** Below this the LP's Elysium side could not take a 10 USDC swap with room to spare. */
+const MIN_P_ELYSIUM_USDC = parseUnits("20", 6);
 
 /** Elysium gas each account should afford at the current max fee, and never less than the floor. */
 const LP_SWAPS = 20n;
@@ -262,6 +265,11 @@ async function main() {
   const elyNeed = wantHype.lp + share.deployer + share.taker;
   const deliver = hP >= elyNeed - wantHype.lp / 10n ? 0n : elyNeed - hP;
 
+  // P's capital wherever it sits now, so a rerun after USDC moved finds the same (or a lower) target.
+  const capital = (await coreHeld(P.address)) / 100n + (await elyUsdc(P.address)) + (await evmUsdc());
+  const P_ELYSIUM_USDC = (pos(capital - RESERVE_USDC) / 2n / 10n ** 6n) * 10n ** 6n;
+  // A rerun after T and the HYPE were paid sees less capital; what P already holds on Elysium still counts.
+  if (P_ELYSIUM_USDC < MIN_P_ELYSIUM_USDC && (await elyUsdc(P.address)) < MIN_P_ELYSIUM_USDC) fail(`P holds ${formatUnits(capital, 6)} USDC in all, too little to put ${formatUnits(MIN_P_ELYSIUM_USDC, 6)} on Elysium; send more USDC to ${P.address} on HyperCore`);
   const usdcTo = [
     { name: "lp", to: P.address, want: P_ELYSIUM_USDC },
     { name: "taker", to: T.address, want: T_ELYSIUM_USDC },
@@ -329,6 +337,7 @@ async function main() {
   say(`PLAN gas on Elysium: P ${formatEther(wantHype.lp)} (${LP_SWAPS} LP swaps), D ${formatEther(wantHype.deployer)} (deploy ${deployGas} gas x1.5), T ${formatEther(wantHype.taker)} HYPE; now P ${formatEther(hP)}, D ${formatEther(hD)}, T ${formatEther(hT)}`);
   if (buy) say(`PLAN buy ${buy.size} HYPE on ${pair.name}, limit ${buy.limit}, at most ${buy.cost.toFixed(2)} USDC (the 10 USDC minimum order; what Elysium does not need stays on HyperCore spot)`);
   if (hypeToEvm > 0n) say(`PLAN move ${formatUnits(hypeToEvm, 8)} HYPE to HyperEVM; bridge ${formatEther(deliver)} HYPE to Elysium (P keeps its part, sends D ${formatEther(share.deployer)} and T ${formatEther(share.taker)})`);
+  say(`PLAN P's capital ${formatUnits(capital, 6)} USDC (HyperCore perp ${formatUnits(perp8, 8)}, spot ${formatUnits(spotUsdc8, 8)}; Elysium ${formatUnits(await elyUsdc(P.address), 6)}; HyperEVM ${formatUnits(onEvmUsdc, 6)}): ${formatUnits(P_ELYSIUM_USDC, 6)} on Elysium (half of what is left after ${formatUnits(RESERVE_USDC, 6)} set aside), the rest on HyperCore perp`);
   for (const x of bridge) say(`PLAN bridge ${formatUnits(x.amount, 6)} USDC to ${x.name} on Elysium (target ${formatUnits(x.want, 6)})`);
   const probe = usdcToEvm > 10n ** 6n && onEvmUsdc === 0n;
   if (usdcToEvm > 0n) say(`PLAN move ${formatUnits(usdcToEvm, 6)} USDC from HyperCore spot to HyperEVM${probe ? ", 1 USDC first as a probe" : ""}`);
