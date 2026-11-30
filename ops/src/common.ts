@@ -5,7 +5,8 @@ import { elysiumChain, key, secret } from "@biloa/lp/dist/src/config.js";
 import { type Address, type Hex, createPublicClient, createWalletClient, defineChain, http } from "viem";
 import { generatePrivateKey, privateKeyToAccount } from "viem/accounts";
 
-export const DIR = "/etc/biloa/mainnet";
+/** The operator's keys; BILOA_KEYS_DIR points the tools at another set (e.g. to empty an old one). */
+export const DIR = process.env.BILOA_KEYS_DIR ?? "/etc/biloa/mainnet";
 export const NET = "Mainnet" as const;
 
 /** Elysium mainnet (Kinetiq docs, "Contract addresses", checked on chain by check.js). */
