@@ -41,7 +41,7 @@ import {
 import { GAS } from "@biloa/lp/dist/src/engine.js";
 import { type Address, type Hex, type Transaction, decodeFunctionData, erc20Abi, formatEther, formatUnits, parseUnits } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
-import { DIR, ELYSIUM_USDC, NET, addressOf, elysium, fail, keyOf, say } from "./common.js";
+import { DIR, ELYSIUM_CHAIN_ID, ELYSIUM_USDC, NET, addressOf, elysium, fail, keyOf, say } from "./common.js";
 
 type Dir = "toElysium" | "toCore";
 const DIRS: Dir[] = ["toElysium", "toCore"];
@@ -122,7 +122,7 @@ async function main() {
     publicClient: ely,
     lock: d.lock,
     clock,
-    send: lpTransport(endpoint),
+    send: lpTransport(endpoint, { chainId: ELYSIUM_CHAIN_ID, lock: d.lock, lp: p }),
     log,
     journal: JOURNAL,
     // T sends its toCore claim the moment it can, inside the new escrow's first seconds, so the

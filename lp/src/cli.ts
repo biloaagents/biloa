@@ -20,6 +20,7 @@ import {
   NEW_ACCOUNT_FEE,
   REGISTRY_ABI,
   checkEndpoint,
+  endpointBase,
   heldUsdc,
   info,
   lpTransport,
@@ -283,7 +284,7 @@ async function quotesThrough(endpoint: string, c: Clients, usdc: string) {
     journal: "/dev/null",
   };
   for (const dir of ["toCore", "toElysium"] as const) {
-    const q = await quoteFrom(taker, lpTransport(endpoint), dir, USDC, usdc);
+    const q = await quoteFrom(taker, lpTransport(endpoint, { chainId: CHAIN_ID, lock: LOCK, lp: c.account.address }), dir, USDC, usdc);
     if (q.lp.core.toLowerCase() !== c.account.address.toLowerCase()) stop(`${new URL(endpoint).host} answers as LP ${q.lp.core}, not this one`);
     say(`QUOTE_OK ${dir} ${usdc} USDC through ${new URL(endpoint).host}: ${formatUnits(BigInt(q.amount), 6)} USDC on Elysium`);
   }
@@ -297,7 +298,7 @@ async function reachable(p: Paths, endpoint: string): Promise<string> {
   let why = "";
   for (let i = 0; i < 24; i++) {
     const since = Math.floor(Date.now() / 1000) - 1;
-    const res = await safeFetchJson(new URL("/quote", endpoint).toString(), {}, { timeoutMs: 15_000 }).catch((e) => ({ failed: String((e as Error).message ?? e) }));
+    const res = await safeFetchJson(`${endpointBase(endpoint)}/quote`, {}, { timeoutMs: 15_000 }).catch((e) => ({ failed: String((e as Error).message ?? e) }));
     if (res && typeof res === "object" && "failed" in res) why = String(res.failed);
     else if ((res as { error?: unknown })?.error === "missing dir") {
       await sleep(1_000);

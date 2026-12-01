@@ -2,7 +2,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { Address } from "viem";
-import { type LpRecord, type Offer, type Quote, rankOffers, serverOf } from "../src/index.js";
+import { type LpRecord, type Offer, type Quote, endpointBase, rankOffers } from "../src/index.js";
 
 const NOW = 1_800_000_000n;
 const DAY = 86_400n;
@@ -49,9 +49,11 @@ test("among LPs with recent expiries the price still decides", () => {
   assert.deepEqual(order(offers, "toCore"), [2, 1]);
 });
 
-test("endpoints that reach the same server count once", () => {
-  const same = ["https://lp.example.com/", "https://lp.example.com/a?b=1", "https://lp.example.com/#x", "https://LP.example.com./c", "https://lp.example.com:443/"];
-  assert.deepEqual([...new Set(same.map((u) => serverOf(new URL(u))))], ["https://lp.example.com"]);
-  assert.equal(serverOf(new URL("https://lp.example.com:8443/q")), "https://lp.example.com:8443");
-  assert.notEqual(serverOf(new URL("https://lp2.example.com/")), "https://lp.example.com");
+test("endpoints keep their path; slash, query, fragment and host dot make no other endpoint", () => {
+  const same = ["https://lp.example.com/", "https://lp.example.com?b=1", "https://lp.example.com/#x", "https://LP.example.com.", "https://lp.example.com:443/"];
+  assert.deepEqual([...new Set(same.map((u) => endpointBase(u)))], ["https://lp.example.com"]);
+  assert.equal(endpointBase("https://relay.example.com/lp/0xAb/"), "https://relay.example.com/lp/0xAb");
+  assert.notEqual(endpointBase("https://relay.example.com/lp/1"), endpointBase("https://relay.example.com/lp/2"));
+  assert.equal(endpointBase("https://lp.example.com:8443/q"), "https://lp.example.com:8443/q");
+  assert.throws(() => endpointBase("http://lp.example.com"), /https/);
 });

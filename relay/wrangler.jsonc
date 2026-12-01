@@ -1,0 +1,11 @@
+{
+  "name": "biloa-relay",
+  "main": "src/index.ts",
+  "workers_dev": false,
+  "preview_urls": false,
+  "compatibility_date": "2026-11-01",
+  "routes": [{ "pattern": "relay.biloaagents.xyz", "custom_domain": true }],
+  "durable_objects": { "bindings": [{ "name": "LP", "class_name": "LpRoom" }] },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["LpRoom"] }],
+  "observability": { "enabled": false }
+}

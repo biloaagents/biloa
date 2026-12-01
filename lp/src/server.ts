@@ -3,8 +3,8 @@
 import { type IncomingMessage, createServer } from "node:http";
 import { isIP } from "node:net";
 
-const PATHS = new Set(["/quote", "/hold", "/refund", "/locked", "/escrow", "/presig"]);
-const MAX_BODY = 16 * 1024;
+export const PATHS = new Set(["/quote", "/hold", "/refund", "/locked", "/escrow", "/presig"]);
+export const MAX_BODY = 16 * 1024;
 
 export function clean(e: unknown): string {
   const err = e as { shortMessage?: string; message?: string };
@@ -30,22 +30,16 @@ export function clientOf(req: IncomingMessage, behindTunnel: boolean): string {
   const peer = req.socket.remoteAddress ?? "";
   const header = req.headers["cf-connecting-ip"];
   const local = peer === "127.0.0.1" || peer === "::1" || peer === "::ffff:127.0.0.1";
-  const ip = behindTunnel && local && typeof header === "string" && isIP(header) ? header : peer;
+  return clientKey(behindTunnel && local && typeof header === "string" && isIP(header) ? header : peer);
+}
+
+/** The rate-limit key of an address: an IPv6 address counts as its /64. */
+export function clientKey(ip: string): string {
   return isIP(ip) === 6 && !ip.startsWith("::ffff:") ? prefix64(ip) : ip;
 }
 
-export function startServer(
-  handle: (path: string, body: unknown, client: string) => Promise<unknown>,
-  o: {
-    host: string;
-    port: number;
-    log: (line: string) => void;
-    quotesPerMinute?: number;
-    callsPerMinute?: number;
-    /** True when the LP is reached only through a Cloudflare Tunnel on this machine. */
-    behindTunnel?: boolean;
-  },
-) {
+/** Per-client call limits over the last minute, shared by the HTTP server and the relay link. */
+export function limiter(quotesPerMinute = 30, callsPerMinute = 120) {
   const seen = new Map<string, number[]>();
   let swept = 0;
   /** True while `key` made fewer than `limit` calls in the last minute; old entries are dropped. */
@@ -61,6 +55,28 @@ export function startServer(
     seen.set(key, recent);
     return true;
   };
+  /** Why a call from `client` to `path` is refused now, or null. */
+  return (client: string, path: string): { code: number; error: string } | null => {
+    if (!allow(client, callsPerMinute)) return { code: 429, error: "too many requests" };
+    if (path === "/quote" && !allow(`q ${client}`, quotesPerMinute)) return { code: 429, error: "too many quotes" };
+    return null;
+  };
+}
+
+export function startServer(
+  /** `raw` is the request body as received, which a signed answer covers. */
+  handle: (path: string, body: unknown, client: string, raw: Buffer) => Promise<unknown>,
+  o: {
+    host: string;
+    port: number;
+    log: (line: string) => void;
+    quotesPerMinute?: number;
+    callsPerMinute?: number;
+    /** True when the LP is reached only through a Cloudflare Tunnel on this machine. */
+    behindTunnel?: boolean;
+  },
+) {
+  const refused = limiter(o.quotesPerMinute, o.callsPerMinute);
   const server = createServer((req, res) => {
     const send = (code: number, obj: unknown) => {
       const body = JSON.stringify(obj);
@@ -70,8 +86,8 @@ export function startServer(
     const path = new URL(req.url ?? "/", "http://lp").pathname;
     if (req.method !== "POST" || !PATHS.has(path)) return send(404, { error: "not found" });
     const ip = clientOf(req, o.behindTunnel ?? false);
-    if (!allow(ip, o.callsPerMinute ?? 120)) return send(429, { error: "too many requests" });
-    if (path === "/quote" && !allow(`q ${ip}`, o.quotesPerMinute ?? 30)) return send(429, { error: "too many quotes" });
+    const limit = refused(ip, path);
+    if (limit) return send(limit.code, { error: limit.error });
     const chunks: Buffer[] = [];
     let size = 0;
     req.on("data", (c: Buffer) => {
@@ -83,13 +99,14 @@ export function startServer(
     });
     req.on("end", () => {
       if (size > MAX_BODY) return;
+      const raw = Buffer.concat(chunks);
       let body: unknown;
       try {
-        body = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+        body = JSON.parse(raw.toString("utf8"));
       } catch {
         return send(200, { error: "body is not JSON" });
       }
-      handle(path, body, ip).then(
+      handle(path, body, ip, raw).then(
         (r) => send(200, r),
         (e) => {
           o.log(`${path} refused: ${clean(e)}`);

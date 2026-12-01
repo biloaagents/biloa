@@ -150,7 +150,7 @@ async function main() {
       if (path === "/refund") say(`  /refund took ${((Date.now() - t) / 1000).toFixed(1)} s`);
     }
   };
-  const send = timed(lpTransport(listed.endpoint.toString())); // safeFetchJson: public addresses only
+  const send = timed(lpTransport(listed.endpoint.toString(), { chainId: d.chainId, lock: d.lock, lp: L.address })); // safeFetchJson: public addresses only
   const startMs = clock.now() - 1_000;
 
   // --- preflight: gas on Elysium and USDC on HyperCore (fund.js prepared both) ---

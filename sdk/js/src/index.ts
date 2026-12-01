@@ -1,3 +1,4 @@
+export * from "./answer.js";
 export * from "./core.js";
 export * from "./endpoint.js";
 export * from "./hypercore.js";

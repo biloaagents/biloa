@@ -12,3 +12,5 @@ e2e/dist/
 ops/node_modules/
 ops/dist/
 release/
+relay/node_modules/
+relay/.wrangler/

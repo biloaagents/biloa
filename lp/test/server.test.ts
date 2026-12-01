@@ -67,3 +67,38 @@ test("behind a tunnel each client gets its own limit; otherwise the header is ig
     direct.close();
   }
 });
+
+test("answers signed over the bytes received verify in the SDK; a changed one does not", async () => {
+  const { MAINNET, lpTransport, signAnswer } = await import("@biloa/sdk");
+  const S = { chainId: MAINNET.chainId, lock: MAINNET.lock };
+  const { generatePrivateKey, privateKeyToAccount } = await import("viem/accounts");
+  const lp = privateKeyToAccount(generatePrivateKey());
+  const server = await startServer(async (path, body, _ip, raw) => signAnswer(lp, S, path, raw, { path, got: body, amount: "9980000", lp: { elysium: (body as { other?: string }).other ?? lp.address } }), {
+    host: "127.0.0.1",
+    port: 0,
+    log: () => {},
+  });
+  const port = (server.address() as { port: number }).port;
+  // Reaches the local server where a taker would reach the listed https endpoint; `tamper` stands for a relay in between.
+  const via = (tamper: (a: Record<string, unknown>) => void) => async (url: string, body: unknown) => {
+    const path = new URL(url).pathname.replace("/lp/1", "");
+    const r = await fetch(`http://127.0.0.1:${port}${path}`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
+    const a = (await r.json()) as Record<string, unknown>;
+    tamper(a);
+    return a;
+  };
+  try {
+    const send = lpTransport("https://relay.example.com/lp/1/", { ...S, lp: lp.address }, via(() => {}));
+    assert.deepEqual(await send("/quote", { dir: "toCore", usdc: "10" }), { path: "/quote", got: { dir: "toCore", usdc: "10" }, amount: "9980000", lp: { elysium: lp.address } });
+    const otherChain = lpTransport("https://relay.example.com/lp/1", { ...S, chainId: 99801, lp: lp.address }, via(() => {}));
+    await assert.rejects(otherChain("/quote", { dir: "toCore" }), /does not verify/);
+    // Signed by the LP but naming another one: refused, so a quote is always the signer's own.
+    await assert.rejects(send("/quote", { other: privateKeyToAccount(generatePrivateKey()).address }), /names another LP/);
+    const changed = lpTransport("https://relay.example.com/lp/1", { ...S, lp: lp.address }, via((a) => (a.amount = "1")));
+    await assert.rejects(changed("/quote", { dir: "toCore", usdc: "10" }), /does not verify/);
+    const stranger = lpTransport("https://relay.example.com/lp/1", { ...S, lp: privateKeyToAccount(generatePrivateKey()).address }, via(() => {}));
+    await assert.rejects(stranger("/hold", { id: "x" }), /does not verify/);
+  } finally {
+    server.close();
+  }
+});

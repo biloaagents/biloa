@@ -3,7 +3,7 @@
 import { readFileSync } from "node:fs";
 import { Clock, HYPE, REGISTRY_ABI, type TakerBase, lpTransport, quoteFrom, spotUsdc, withdrawable } from "@biloa/sdk";
 import { type Address, erc20Abi, formatEther, formatUnits } from "viem";
-import { DIR, ELYSIUM_USDC, NET, addressOf, elysium, fail, keyOf, say } from "./common.js";
+import { DIR, ELYSIUM_CHAIN_ID, ELYSIUM_USDC, NET, addressOf, elysium, fail, keyOf, say } from "./common.js";
 
 async function main() {
   const endpoint = process.argv[2];
@@ -28,7 +28,7 @@ async function main() {
     log: () => undefined,
     journal: `${DIR}/taker-journal.json`,
   };
-  const send = lpTransport(endpoint);
+  const send = lpTransport(endpoint, { chainId: ELYSIUM_CHAIN_ID, lock: d.lock, lp: P });
   for (const dir of ["toCore", "toElysium"] as const) {
     const q = await quoteFrom(taker, send, dir, ELYSIUM_USDC, "10");
     say(`QUOTE_OK ${dir} 10 USDC: ${formatUnits(BigInt(q.amount), 6)} USDC on Elysium`);

@@ -35,7 +35,7 @@ import {
 } from "@biloa/sdk";
 import { type Address, erc20Abi, formatEther, formatUnits, parseUnits } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
-import { DIR, ELYSIUM_USDC, NET, elysium, fail, keyOf, say } from "./common.js";
+import { DIR, ELYSIUM_CHAIN_ID, ELYSIUM_USDC, NET, elysium, fail, keyOf, say } from "./common.js";
 import { key } from "@biloa/lp/dist/src/config.js";
 
 type Dir = "toElysium" | "toCore";
@@ -99,7 +99,7 @@ async function main() {
     publicClient: ely,
     lock: d.lock,
     clock,
-    send: lpTransport(endpoint),
+    send: lpTransport(endpoint, { chainId: ELYSIUM_CHAIN_ID, lock: d.lock, lp: p }),
     log: (m: string) => {
       say(`  ${m.replace(/https?:\/\/\S+/g, "[url]").slice(0, 300)}`);
     },

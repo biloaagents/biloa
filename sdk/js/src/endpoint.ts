@@ -89,6 +89,18 @@ export function checkEndpoint(raw: string): URL {
 }
 
 /**
+ * The base URL an endpoint's requests go to (`${base}/quote` and the like): the path is kept, so
+ * several LPs can share one host such as a relay; a trailing slash, the query, the fragment and a
+ * trailing dot on the host are dropped, as they make no other endpoint.
+ */
+export function endpointBase(endpoint: string | URL): string {
+  const url = checkEndpoint(String(endpoint));
+  const origin = new URL(url.origin);
+  origin.hostname = origin.hostname.replace(/\.$/, "");
+  return origin.origin + url.pathname.replace(/\/+$/, "");
+}
+
+/**
  * POSTs JSON to an untrusted endpoint: every resolved address must be public, redirects are not
  * followed, and the answer is capped in size and in total time.
  */

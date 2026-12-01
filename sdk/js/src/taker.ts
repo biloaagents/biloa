@@ -1,6 +1,7 @@
 // Taker side of a swap, in both directions. Every check that protects the taker's funds runs
 // before anything is locked or funded, and everything needed to finish or refund a swap is
 // written to the journal first, so resumeSwaps() can complete it after a crash.
+import { randomBytes } from "node:crypto";
 import { dirname } from "node:path";
 import { closeSync, existsSync, fsyncSync, openSync, readFileSync, renameSync, writeSync } from "node:fs";
 import {
@@ -18,7 +19,8 @@ import {
 } from "viem";
 import { generatePrivateKey, privateKeyToAccount } from "viem/accounts";
 import { type Signature, addressOf, complete, compressKey, newSecret, pointOf, presign, verifyPresig } from "./core.js";
-import { safeFetchJson } from "./endpoint.js";
+import { type AnswerScope, checkAnswer } from "./answer.js";
+import { endpointBase, safeFetchJson } from "./endpoint.js";
 import { type Network, escrowReady, innerDigest, multiSigSigners, sendUsdc, signInner, withdrawable } from "./hypercore.js";
 import {
   HYPE,
@@ -69,15 +71,32 @@ export type Send = (path: string, body: unknown) => Promise<unknown>;
 /** How long a claim keeps waiting out HyperCore before a later run takes over. */
 const WAIT_LIMIT_MS = 20 * 60_000;
 
-/** Talks to an LP agent. LP refusals come back as { error } and are thrown here. */
+/** The LP that must sign an answer: its listed address, or read from the answer (a quote names its LP). */
+export type AnswerSigner = Address | ((answer: Record<string, unknown>) => Address | undefined);
+
+/**
+ * Talks to an LP agent at its listed endpoint. LP refusals come back as { error } and are thrown
+ * here; every other answer must carry the LP's signature for this chain and lock, so a relay in
+ * between cannot change it. A quote must name the LP that signed it.
+ */
 export function lpTransport(
   endpoint: string,
+  o: AnswerScope & { lp: AnswerSigner },
   post: (url: string, body: unknown, o: { timeoutMs: number }) => Promise<unknown> = safeFetchJson,
 ): Send {
+  const base = endpointBase(endpoint);
+  const fixed = typeof o.lp === "string" ? o.lp : undefined;
+  const expect = fixed ? () => fixed : (o.lp as Exclude<AnswerSigner, Address>);
+  const scope = { chainId: o.chainId, lock: o.lock };
   return async (path, body) => {
-    const res = await post(new URL(path, endpoint).toString(), body, { timeoutMs: 180_000 });
+    // The bytes safeFetchJson sends; the LP signs over the bytes it received.
+    const request = JSON.stringify(body);
+    const res = await post(base + path, body, { timeoutMs: 180_000 });
     if (res && typeof res === "object" && "error" in res) throw new Error(`LP refused: ${String((res as { error: unknown }).error).slice(0, 300)}`);
-    return res;
+    const answer = await checkAnswer(scope, path, request, res, expect);
+    const named = (answer.lp as { elysium?: unknown } | undefined)?.elysium;
+    if (path === "/quote" && fixed && (typeof named !== "string" || named.toLowerCase() !== fixed.toLowerCase())) throw new Error("quote names another LP than the one that signed it");
+    return answer;
   };
 }
 
@@ -313,9 +332,11 @@ function readQuote(raw: unknown, req: QuoteRequest, now: number, limits: typeof 
   return q;
 }
 
-function request(cfg: TakerBase, dir: QuoteRequest["dir"], token: Address, usdc: string): QuoteRequest {
+function request(cfg: TakerBase, dir: QuoteRequest["dir"], token: Address, usdc: string): QuoteRequest & { nonce: string } {
   const core = privateKeyToAccount(cfg.coreKey);
-  return { dir, token, usdc, taker: { core: core.address, key: compressKey(core.publicKey), elysium: cfg.elysium.account.address } };
+  // The nonce makes each request, and so each signed quote, unique: an old one cannot be served again.
+  const nonce = randomBytes(16).toString("hex");
+  return { dir, token, usdc, taker: { core: core.address, key: compressKey(core.publicKey), elysium: cfg.elysium.account.address }, nonce };
 }
 
 /** Everything a taker needs except the LP it talks to. */

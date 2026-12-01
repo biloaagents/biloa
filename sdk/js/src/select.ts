@@ -3,7 +3,7 @@
 // signed, so nobody can give an LP failures it never agreed to. Claims can be inflated by an LP
 // trading with itself, so they only break ties; a recent expiry cannot be undone.
 import type { Address } from "viem";
-import { safeFetchJson } from "./endpoint.js";
+import { endpointBase, safeFetchJson } from "./endpoint.js";
 import { type LpRecord, listLps, netOfFee, readRecord } from "./lock.js";
 import type { Direction, Quote } from "./swap.js";
 import { NotTaken, type Send, type TakerBase, lpTransport, quoteFrom, takeToCore, takeToElysium } from "./taker.js";
@@ -42,16 +42,6 @@ export type SwapOrder =
 
 const DAY = 86_400n;
 
-/**
- * The server an endpoint reaches: requests go to "/quote" and the like at its origin, so the path,
- * query and fragment, and a trailing dot on the host, make no other server.
- */
-export function serverOf(endpoint: URL): string {
-  const u = new URL(endpoint.origin);
-  u.hostname = u.hostname.replace(/\.$/, "");
-  return u.origin;
-}
-
 const recent = (r: LpRecord, now: bigint, window: bigint) => r.lastExpiry > 0n && r.lastExpiry + window > now;
 
 /** Record order: no recent expiry first, then more claims, then fewer expiries. */
@@ -79,9 +69,9 @@ export function rankOffers(offers: Offer[], dir: Direction, now: bigint, recentS
 }
 
 /**
- * Quotes from the listed LPs, checked and ranked. Each server is asked once, best records first;
- * its quote belongs to the listed address it names, and other entries listing the same server
- * are refused.
+ * Quotes from the listed LPs, checked and ranked. Each endpoint (host and path) is asked once,
+ * best records first; its quote must be signed by the listed address it names, and other entries
+ * listing the same endpoint are refused.
  */
 export async function findOffers(
   cfg: TakerBase,
@@ -89,13 +79,14 @@ export async function findOffers(
   { registry, recentSeconds = 7n * DAY, maxListed = 200n, windowMs = 8_000, parallel = 16, wrap }: PickOptions,
 ): Promise<{ offers: Offer[]; refused: Refusal[] }> {
   const listed = await listLps(cfg.publicClient, registry, { max: maxListed, lock: cfg.lock });
+  const scope = { chainId: await cfg.publicClient.getChainId(), lock: cfg.lock };
   const block = await cfg.publicClient.getBlock();
   const now = block.timestamp;
   const records: LpRecord[] = [];
   for (let i = 0; i < listed.length; i += 20) {
     records.push(...(await Promise.all(listed.slice(i, i + 20).map((e) => readRecord(cfg.publicClient, cfg.lock, e.lp, block.number)))));
   }
-  const entries = listed.map((e, i) => ({ lp: e.lp, endpoint: serverOf(e.endpoint), record: records[i]! }));
+  const entries = listed.map((e, i) => ({ lp: e.lp, endpoint: endpointBase(e.endpoint), record: records[i]! }));
   entries.sort((a, b) => byRecord(a.record, b.record, now, recentSeconds));
   const byEndpoint = new Map<string, typeof entries>();
   for (const e of entries) byEndpoint.set(e.endpoint, [...(byEndpoint.get(e.endpoint) ?? []), e]);
@@ -109,7 +100,12 @@ export async function findOffers(
     const left = end - Date.now();
     if (left < 1_000) return refuse(list, "not asked in time");
     try {
-      const post = lpTransport(endpoint, (url, body) => safeFetchJson(url, body, { timeoutMs: left }));
+      // Signed by the LP the quote names, which must be one listed at this endpoint.
+      const named = (a: Record<string, unknown>) => {
+        const lp = (a.lp as { elysium?: unknown } | undefined)?.elysium;
+        return typeof lp === "string" && list.some((e) => e.lp.toLowerCase() === lp.toLowerCase()) ? (lp as Address) : undefined;
+      };
+      const post = lpTransport(endpoint, { ...scope, lp: named }, (url, body) => safeFetchJson(url, body, { timeoutMs: left }));
       const quote = await quoteFrom(cfg, post, order.dir, order.token, order.usdc);
       // The record read is the listed address's, so the quote must pay that address.
       const owner = list.find((e) => e.lp.toLowerCase() === quote.lp.elysium.toLowerCase());
@@ -118,7 +114,7 @@ export async function findOffers(
       const amount = BigInt(quote.amount);
       if (order.dir === "toCore" && amount > order.maxAmount) return refuse([owner], `asks ${amount}, more than ${order.maxAmount}`);
       if (order.dir === "toElysium" && netOfFee(amount) < order.minNet) return refuse([owner], `pays ${netOfFee(amount)}, less than ${order.minNet}`);
-      const send = lpTransport(endpoint);
+      const send = lpTransport(endpoint, { ...scope, lp: owner.lp });
       offers.push({ lp: owner.lp, endpoint, send: wrap ? wrap(send) : send, quote, record: owner.record });
     } catch (err) {
       refuse(list, String((err as Error).message ?? err).slice(0, 200));
