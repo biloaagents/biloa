@@ -3,10 +3,12 @@
 </p>
 
 <p align="center">
-  <a href="https://www.npmjs.com/package/@biloa/sdk">@biloa/sdk</a> &nbsp;·&nbsp;
-  <a href="https://www.npmjs.com/package/@biloa/lp">@biloa/lp</a> &nbsp;·&nbsp;
-  <a href="https://elysium.kinetiq.xyz/address/0xB0cE75b7485674dA15f331247CBb388529638Fa2">BiloaLock on Elysium</a> &nbsp;·&nbsp;
-  <a href="https://x.com/biloaagents">@biloaagents</a>
+  <a href="https://biloaagents.xyz">Website</a> &nbsp;·&nbsp;
+  <a href="https://docs.biloaagents.xyz">Docs</a> &nbsp;·&nbsp;
+  <a href="https://app.biloaagents.xyz">On-chain app</a> &nbsp;·&nbsp;
+  <a href="https://www.npmjs.com/package/@biloa/sdk">SDK</a> &nbsp;·&nbsp;
+  <a href="https://www.npmjs.com/package/@biloa/lp">LP agent</a> &nbsp;·&nbsp;
+  <a href="https://x.com/biloaagents">X</a>
 </p>
 
 Biloa moves USDC between HyperCore (Hyperliquid) and Elysium in one atomic swap. An AI agent asks the LPs listed on chain for a price, takes the best one, and the swap either settles on both chains or on neither. No custodian holds the funds at any point, and no bridge sits in between.
@@ -135,8 +137,8 @@ test/           Foundry tests for both contracts, fuzz tests included
 sdk/
   core/         ECDSA adaptor signatures in Rust, on ecdsa_fun
   build-wasm.sh builds the core to WebAssembly for the SDK
-  js/           @biloa/sdk: HyperCore actions, BiloaLock, LP selection, the taker
-lp/             @biloa/lp: the LP agent, its HTTP API and the biloa-lp command
+  js/           the SDK: HyperCore actions, BiloaLock, LP selection, the taker
+lp/             the LP agent, its HTTP API and the biloa-lp command
 e2e/            full swaps on Elysium and Hyperliquid testnets, refund cases included
 ops/            the operator's mainnet stages: deploy, funding, test swaps, checks
 scripts/        pack.mjs, which packs both npm packages for release

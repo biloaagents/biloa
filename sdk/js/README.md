@@ -1,4 +1,4 @@
-# @biloa/sdk
+# Biloa SDK
 
 TypeScript SDK for [Biloa Agents](https://github.com/biloaagents/biloa). It swaps USDC between HyperCore (Hyperliquid) and Elysium in one atomic step. No custodian holds the funds and no bridge sits in between.
 
@@ -59,7 +59,7 @@ const out = await swapBest(
 console.log(out.result, out.lp); // "swapped" or "refunded", and the LP that took it
 ```
 
-To swap the other way, from Elysium to HyperCore, pass `{ dir: "toCore", token: MAINNET.usdc, usdc: "10", maxAmount: parseUnits("10.05", 6) }`. Here `maxAmount` caps what the taker pays on Elysium. A swap in this direction can also end `"abandoned"`, when the lock never landed on Elysium and nothing was paid there, or `"unconfirmed"`, when a restart finds the escrow already emptied by the claim it sent before.
+To swap the other way, from Elysium to HyperCore, pass `{ dir: "toCore", token: MAINNET.usdc, usdc: "10", maxAmount: parseUnits("10.05", 6) }`. Here `maxAmount` caps what the taker pays on Elysium. A swap in this direction can also end `"abandoned"`, when the lock never landed on Elysium and nothing was paid there, or `"unconfirmed"`, when a claim was sent and the escrow is now empty but it is not known whether that claim or the LP's refund took it; check the HyperCore balance.
 
 ## Resume after a crash
 
@@ -73,7 +73,7 @@ for (const r of await resumeSwaps(taker)) console.log(r.id, r.result);
 
 ## What the taker needs
 
-- USDC on HyperCore, on perp in standard mode (`toStandardPerp` sets this up): the amount of each swap to Elysium, and 1.01 USDC to open the escrow of each swap to HyperCore.
+- USDC on HyperCore, on perp in standard mode (`toStandardPerp` sets this up): the amount of each swap to Elysium plus 1 USDC for its new escrow account, and 1.01 USDC to open the escrow of each swap to HyperCore.
 - USDC on Elysium, for swaps to HyperCore.
 - A little HYPE on Elysium for gas.
 - An Elysium RPC URL.
@@ -93,7 +93,7 @@ The SDK exports these as `MAINNET`. Both contracts are verified on [elysium.kine
 
 ## Run an LP
 
-[`@biloa/lp`](https://www.npmjs.com/package/@biloa/lp) sets up an LP agent with one command: wallet, funding, services and listing.
+[The Biloa LP agent](https://www.npmjs.com/package/@biloa/lp) sets up an LP with one command: wallet, funding, services and listing.
 
 ## License
 

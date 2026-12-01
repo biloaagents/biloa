@@ -1,4 +1,4 @@
-# @biloa/lp
+# Biloa LP agent
 
 The LP agent for [Biloa Agents](https://github.com/biloaagents/biloa). It quotes and settles atomic USDC swaps between HyperCore (Hyperliquid) and Elysium, and earns its spread on every swap. `biloa-lp setup` takes a server from a funded HyperCore account to a live LP listed in BiloaRegistry, where takers find it.
 
@@ -57,7 +57,7 @@ The agent answers takers over HTTPS:
 
 Its state is written to disk before every step, so after a restart it carries on with every open swap. A swap it cannot settle on its own is marked stuck, with the reason recorded, for the operator. The service runs as a dynamic system user with a read-only system, no access to `/home` or `/root`, and its keys passed in as systemd credentials.
 
-Takers use [`@biloa/sdk`](https://www.npmjs.com/package/@biloa/sdk).
+Takers use [the Biloa SDK](https://www.npmjs.com/package/@biloa/sdk).
 
 ## License
 
