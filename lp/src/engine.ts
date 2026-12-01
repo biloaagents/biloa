@@ -17,6 +17,7 @@ import {
   type Log,
   MIN_CLAIM_WINDOW,
   ACTIVATION_DUST,
+  CLAIM_GAS,
   type Network,
   type Quote,
   type QuoteRequest,
@@ -24,6 +25,7 @@ import {
   type Timing,
   addressOf,
   assertFreshNonce,
+  claimGasCost,
   claimSafely,
   complete,
   compressKey,
@@ -78,7 +80,9 @@ import {
   type Transport,
   type WalletClient,
   erc20Abi,
+  formatEther,
   formatUnits,
+  parseEther,
   parseUnits,
   recoverAddress,
   serializeSignature,
@@ -186,6 +190,10 @@ interface Swap {
   fundedAt?: number;
   /** toCore: a clock time after the LP's last funding send; unset while funding may still send. */
   fundedTo?: number;
+  /** toElysium: the taker held its claim's gas after the lock, or the LP sent it (or gave up). */
+  gasSent?: boolean;
+  /** toElysium: failed tries to send the claim's gas. */
+  gasTries?: number;
   note?: string;
 }
 
@@ -246,6 +254,13 @@ const WALKAWAYS_PER_TAKER = 3;
  * of nothing 21,012). The testnet run checks the LP's locks, claims and approvals against these.
  */
 export const GAS = { lock: 300_000n, claim: 150_000n, approve: 90_000n, refund: 75_000n, poke: 35_000n };
+/**
+ * toElysium: HYPE sent to a taker short of its claim's gas, counted in gas units: the taker is
+ * topped up to twice CLAIM_GAS at the fee cap (fees may rise before it claims), plus the send.
+ */
+export const GAS_DROP = 2n * CLAIM_GAS + GAS.poke;
+/** The most HYPE sent to one taker for its claim; above it (fees far up) quotes stop offering gas. */
+export const MAX_GAS_DROP = parseEther("0.003");
 
 /** What a swap may still take from the LP: USDC on HyperCore (8 decimals), HYPE and USDC on Elysium, gas. */
 export interface Need {
@@ -282,7 +297,7 @@ export function setAside(dir: Direction, token: Address, usdc: string, amount: b
   // Each path may send two transactions of nothing for a fresh block on an idle chain.
   if (dir === "toCore") return { ...NONE, core: parseUnits(usdc, 8), gas: GAS.claim + 2n * GAS.poke };
   const hype = token === HYPE;
-  return { ...NONE, hype: hype ? amount : 0n, usdc: hype ? 0n : amount, gas: (hype ? 0n : GAS.approve) + GAS.lock + GAS.refund + 2n * GAS.poke };
+  return { ...NONE, hype: hype ? amount : 0n, usdc: hype ? 0n : amount, gas: (hype ? 0n : GAS.approve) + GAS.lock + GAS.refund + 2n * GAS.poke + GAS_DROP };
 }
 
 /** What claimRoom reads of a swap; refundLeft is the future nonces its refund may still use. */
@@ -355,6 +370,10 @@ export class LpEngine {
   private struck = new Set<string>();
   private caps: { hype: bigint; usdc: bigint } = { hype: 0n, usdc: 0n };
   private sending: Promise<unknown> = Promise.resolve();
+  /** toElysium swaps whose taker is being sent its claim gas now. */
+  private sendingGas = new Set<string>();
+  /** The last HYPE a claim needed, kept 10 s: quotes do not each ask the RPC for fees. */
+  private claimCostSeen?: { at: number; cost: bigint };
   private halted = false;
   readonly core;
 
@@ -514,7 +533,7 @@ export class LpEngine {
     }
     // A lock being sent still counts until its receipt, after its tokens left the LP's balance.
     if ((s.stage === "quoted" || s.stage === "escrowed" || s.stage === "locked") && this.holding(s, now)) return all;
-    return s.stage === "locked" ? { ...NONE, gas: GAS.refund + GAS.poke } : NONE;
+    return s.stage === "locked" ? { ...NONE, gas: GAS.refund + GAS.poke + (s.gasSent ? 0n : GAS_DROP) } : NONE;
   }
 
   /** The LP's live balances: perp USDC on HyperCore (8 decimals), HYPE and USDC on Elysium, and the fee cap. */
@@ -753,7 +772,7 @@ export class LpEngine {
       expiresAt: s.expiresAt,
       timing: this.cfg.timing,
       refundNonce: s.refundNonce,
-      ...(dir === "toCore" ? { escrow: s.escrow, point: s.point } : {}),
+      ...(dir === "toCore" ? { escrow: s.escrow, point: s.point } : { gasDrop: 2n * (await this.claimCost()) <= MAX_GAS_DROP }),
     };
   }
 
@@ -1056,9 +1075,57 @@ export class LpEngine {
           }),
         );
         this.cfg.log(`swap ${s.id} locked ${amount} for ${s.taker.elysium} until ${deadline}`);
+        // Not waited on: the taker learns of the lock at once and claims when the gas is there. A
+        // send that fails is tried again by the swap's next step.
+        void this.sendClaimGas(s).catch((e) => this.cfg.log(`swap ${s.id} claim gas: ${String(e).slice(0, 200)}`));
         return { deadline: deadline.toString() };
       });
     });
+  }
+
+  /**
+   * The taker sends its own claim, which reveals the secret the LP needs for the escrow: a taker
+   * short of the claim's gas gets it from the LP, topped up to twice what a claim needs now. Its
+   * balance is read first, so a send that landed before a restart is not sent again.
+   */
+  /** What a claim needs now, from fees at most 10 s old; when the RPC fails, from fees at most 60 s old. */
+  private async claimCost(): Promise<bigint> {
+    const now = Date.now();
+    if (this.claimCostSeen && now - this.claimCostSeen.at < 10_000) return this.claimCostSeen.cost;
+    try {
+      const cost = await claimGasCost(this.cfg.publicClient);
+      this.claimCostSeen = { at: now, cost };
+      return cost;
+    } catch (e) {
+      if (this.claimCostSeen && now - this.claimCostSeen.at < 60_000) return this.claimCostSeen.cost;
+      throw e;
+    }
+  }
+
+  private async sendClaimGas(s: Swap) {
+    // One send per swap at a time: the answer to /presig and the swap's step may both get here.
+    if (s.gasSent || this.sendingGas.has(s.id)) return;
+    this.sendingGas.add(s.id);
+    try {
+      const to = s.taker.elysium;
+      const need = await this.claimCost();
+      const have = await this.cfg.publicClient.getBalance({ address: to });
+      if (have < need) {
+        // Fees far up since the quote: a send the cap keeps below a claim's cost would only be lost.
+        if (need - have > MAX_GAS_DROP) {
+          this.cfg.log(`swap ${s.id} claim gas: ${formatEther(need)} HYPE a claim needs now is above the cap; none sent`);
+          this.set(s, { gasSent: true, note: "claim gas above the cap, none sent" });
+          return;
+        }
+        const value = 2n * need - have < MAX_GAS_DROP ? 2n * need - have : MAX_GAS_DROP;
+        // In the LP's queue of Elysium transactions, which waits for each receipt.
+        await this.serial(() => this.cfg.elysium.sendTransaction({ to, value }));
+        this.cfg.log(`swap ${s.id} sent ${formatEther(value)} HYPE to ${to} for its claim`);
+      }
+      this.set(s, { gasSent: true });
+    } finally {
+      this.sendingGas.delete(s.id);
+    }
   }
 
   private async stepToElysium(s: Swap, now: number) {
@@ -1072,6 +1139,15 @@ export class LpEngine {
     }
     if (!s.lockId || !s.deadline || !s.presig) return;
     let state = (await readLock(this.cfg.publicClient, this.cfg.lock, s.lockId)).state;
+    // Only while a claim can still land; a send that fails never holds up the refund below, and
+    // after three failures the LP stops trying.
+    if (state === LockState.Locked && !s.gasSent && BigInt(Math.floor(Date.now() / 1000)) + MARGIN < BigInt(s.deadline)) {
+      await this.sendClaimGas(s).catch((e) => {
+        const tries = (s.gasTries ?? 0) + 1;
+        this.cfg.log(`swap ${s.id} claim gas (try ${tries}): ${String(e).slice(0, 200)}`);
+        this.set(s, tries >= 3 ? { gasTries: tries, gasSent: true, note: "claim gas not sent after 3 tries" } : { gasTries: tries });
+      });
+    }
     if (state === LockState.Claimed) {
       const usdc = parseUnits(s.usdc, 8);
       if (parseUnits(await withdrawable(this.cfg.network, s.escrow!), 8) < usdc) {

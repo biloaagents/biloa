@@ -72,7 +72,7 @@ serve({
   name: "biloa",
   version: VERSION,
   instructions:
-    "Biloa swaps USDC between Hyperliquid's HyperCore and Elysium atomically, with LPs listed on chain. Call quote first, then swap. The agent's wallet (~/.biloa/agent/key unless BILOA_KEY_FILE is set) needs USDC on the side it pays from, 1 to 1.01 USDC on HyperCore for the escrow account, and at least 0.001 HYPE on Elysium for gas.",
+    "Biloa swaps USDC between Hyperliquid's HyperCore and Elysium atomically, with LPs listed on chain. Call quote first, then swap. The agent's wallet (~/.biloa/agent/key unless BILOA_KEY_FILE is set) needs USDC on the side it pays from, 1 to 1.01 USDC on HyperCore for the escrow account, and for toCore at least 0.001 HYPE on Elysium for gas (for toElysium the LP sends the claim's gas to a wallet that has none).",
   tools,
 });
 

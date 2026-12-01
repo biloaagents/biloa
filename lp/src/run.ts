@@ -1,8 +1,8 @@
 // The LP agent as a library (startLp) and as a process run from its config file (runLp).
 import { readFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
-import { Clock, DEFAULT_TIMING, type Network, REGISTRY_ABI, checkEndpoint, signAnswer } from "@biloa/sdk";
-import { type Address, type Hex, createPublicClient, createWalletClient, http } from "viem";
+import { Clock, DEFAULT_TIMING, ELYSIUM_PUBLIC_RPC, type Network, REGISTRY_ABI, checkEndpoint, elysiumTransport, signAnswer } from "@biloa/sdk";
+import { type Address, type Hex, createPublicClient, createWalletClient } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
 import { elysiumChain, key, secret } from "./config.js";
 import { LpEngine } from "./engine.js";
@@ -43,7 +43,8 @@ export interface FileConfig extends LpSettings {
 }
 
 export interface LpOptions extends LpSettings {
-  rpcUrl: string;
+  /** An own Elysium RPC (with its API key); the public RPC serves without one and backs it up with one. */
+  rpcUrl?: string;
   /** HyperCore key: funds and signs escrows. */
   coreKey: Hex;
   /** Elysium key, the address the LP is listed under; the HyperCore key when left out. */
@@ -100,10 +101,11 @@ export async function startLp(o: LpOptions): Promise<LpHandle> {
   const endpoint = listing ? checkEndpoint(listing).toString() : undefined;
   if (o.host !== undefined && o.port === undefined) throw new Error("host needs a port");
   if (o.port === undefined && !o.relay) throw new Error("an LP without a relay needs host and port");
-  const chain = elysiumChain(o.chainId, o.rpcUrl);
-  const publicClient = createPublicClient({ chain, transport: http(o.rpcUrl) });
+  const chain = elysiumChain(o.chainId, o.rpcUrl ?? ELYSIUM_PUBLIC_RPC);
+  const transport = elysiumTransport(o.rpcUrl);
+  const publicClient = createPublicClient({ chain, transport });
   if ((await publicClient.getChainId()) !== o.chainId) throw new Error("RPC serves another chain");
-  const elysium = createWalletClient({ account, chain, transport: http(o.rpcUrl) });
+  const elysium = createWalletClient({ account, chain, transport });
   if (endpoint && o.registry) {
     // Takers refuse a registry bound to another lock, so a listing there would never be used.
     const bound = await publicClient.readContract({ address: o.registry, abi: REGISTRY_ABI, functionName: "lock" });

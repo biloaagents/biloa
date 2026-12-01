@@ -351,6 +351,8 @@ export interface Quote {
   /** toCore only: escrow the LP will open, and the point the claim is encrypted under. */
   escrow?: Address;
   point?: Hex;
+  /** toElysium only: when it locks, the LP sends HYPE for the claim's gas to a taker short of it. */
+  gasDrop?: boolean;
 }
 
 /** Checks the shape of a JSON message field by field. */

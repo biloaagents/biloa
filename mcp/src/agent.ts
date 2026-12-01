@@ -3,9 +3,9 @@
 import { closeSync, existsSync, fsyncSync, linkSync, mkdirSync, openSync, statSync, unlinkSync, writeSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
-import { Clock, MAINNET, type TakerBase, elysiumMainnet, heldUsdc } from "@biloa/sdk";
+import { Clock, MAINNET, type TakerBase, elysiumMainnet, elysiumTransport, heldUsdc } from "@biloa/sdk";
 import { key, secret } from "@biloa/lp/dist/src/config.js";
-import { type Address, type Hex, createPublicClient, createWalletClient, erc20Abi, formatEther, formatUnits, http } from "viem";
+import { type Address, type Hex, createPublicClient, createWalletClient, erc20Abi, formatEther, formatUnits } from "viem";
 import { generatePrivateKey, privateKeyToAccount } from "viem/accounts";
 
 export interface AgentPaths {
@@ -20,10 +20,13 @@ export function agentPaths(env: NodeJS.ProcessEnv = process.env): AgentPaths {
   return { dir, keyFile: env.BILOA_KEY_FILE ? resolve(env.BILOA_KEY_FILE) : join(dir, "key"), journal: join(dir, "journal.json") };
 }
 
-/** The Elysium RPC URL: BILOA_RPC_URL, else the 0600 file BILOA_RPC_FILE. */
-export function rpcUrl(env: NodeJS.ProcessEnv = process.env): string {
-  const url = env.BILOA_RPC_URL ?? (env.BILOA_RPC_FILE ? secret(resolve(env.BILOA_RPC_FILE)) : "");
-  if (!/^https:\/\/\S+$/.test(url)) throw new Error("set BILOA_RPC_URL (or BILOA_RPC_FILE) to an Elysium mainnet RPC URL starting with https://");
+/**
+ * An own Elysium RPC URL, optional: BILOA_RPC_URL, else the 0600 file BILOA_RPC_FILE. Without
+ * one the public RPC serves; with one, the public RPC is its fallback.
+ */
+export function rpcUrl(env: NodeJS.ProcessEnv = process.env): string | undefined {
+  const url = env.BILOA_RPC_URL || (env.BILOA_RPC_FILE ? secret(resolve(env.BILOA_RPC_FILE)) : undefined);
+  if (url !== undefined && !/^https:\/\/\S+$/.test(url)) throw new Error("BILOA_RPC_URL (or BILOA_RPC_FILE) must be an Elysium mainnet RPC URL starting with https://");
   return url;
 }
 
@@ -62,9 +65,10 @@ export function taker(log: (line: string) => void, env: NodeJS.ProcessEnv = proc
     mkdirSync(p.dir, { recursive: true, mode: 0o700 });
     if (statSync(p.dir).mode & 0o077) throw new Error(`${p.dir} must be 0700: chmod 700 ${p.dir}`);
     const chain = elysiumMainnet(url);
-    const publicClient = createPublicClient({ chain, transport: http(url) });
+    const transport = elysiumTransport(url);
+    const publicClient = createPublicClient({ chain, transport });
     if ((await publicClient.getChainId()) !== MAINNET.chainId) throw new Error("the RPC does not serve Elysium mainnet (chain 99901)");
-    const elysium = createWalletClient({ account: privateKeyToAccount(coreKey), chain, transport: http(url) });
+    const elysium = createWalletClient({ account: privateKeyToAccount(coreKey), chain, transport });
     return { network: MAINNET.network, coreKey, elysium, publicClient, lock: MAINNET.lock, clock: await Clock.of(MAINNET.network), log, journal: p.journal };
   })().catch((e) => {
     made = undefined;

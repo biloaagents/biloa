@@ -1,5 +1,6 @@
 // Biloa on mainnet: the contracts on Elysium (chain 99901), verified on elysium.kinetiq.xyz.
 import { type Address, type Chain, defineChain } from "viem";
+import { ELYSIUM_PUBLIC_RPC } from "./rpc.js";
 
 export const MAINNET = {
   network: "Mainnet",
@@ -12,8 +13,8 @@ export const MAINNET = {
   usdc: "0xb47c4C8F73F009CC0C0d3f92B388d13E293F0B65" as Address,
 } as const;
 
-/** Elysium mainnet for viem clients, reached through `rpcUrl`. */
-export function elysiumMainnet(rpcUrl: string): Chain {
+/** Elysium mainnet for viem clients; pair it with elysiumTransport. `rpcUrl` defaults to the public RPC. */
+export function elysiumMainnet(rpcUrl: string = ELYSIUM_PUBLIC_RPC): Chain {
   return defineChain({
     id: MAINNET.chainId,
     name: "Elysium",

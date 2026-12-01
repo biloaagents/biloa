@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { HYPE } from "@biloa/sdk";
-import { GAS, lacking, setAside } from "../src/engine.js";
+import { GAS, GAS_DROP, lacking, setAside } from "../src/engine.js";
 
 const USDC = "0x7d29d8047b905000459c0e80c34a26ceedcb47b2";
 // Elysium testnet's fee cap on 29 Nov 2026: 0.1 gwei base fee.
@@ -10,9 +10,10 @@ const FEE = 120_000_000n;
 test("a swap sets aside what it will take from the LP", () => {
   assert.deepEqual(setAside("toCore", HYPE, "200", 3n), { core: 20_000_000_000n, hype: 0n, usdc: 0n, gas: GAS.claim + 2n * GAS.poke });
   const hype = setAside("toElysium", HYPE, "200", 5n * 10n ** 18n);
-  assert.deepEqual(hype, { core: 0n, hype: 5n * 10n ** 18n, usdc: 0n, gas: GAS.lock + GAS.refund + 2n * GAS.poke });
+  // toElysium also counts the claim gas the LP may send to its taker.
+  assert.deepEqual(hype, { core: 0n, hype: 5n * 10n ** 18n, usdc: 0n, gas: GAS.lock + GAS.refund + 2n * GAS.poke + GAS_DROP });
   const usdc = setAside("toElysium", USDC, "200", 199_600_000n);
-  assert.deepEqual(usdc, { core: 0n, hype: 0n, usdc: 199_600_000n, gas: GAS.approve + GAS.lock + GAS.refund + 2n * GAS.poke });
+  assert.deepEqual(usdc, { core: 0n, hype: 0n, usdc: 199_600_000n, gas: GAS.approve + GAS.lock + GAS.refund + 2n * GAS.poke + GAS_DROP });
 });
 
 test("two swaps on one side do not fit where one does", () => {

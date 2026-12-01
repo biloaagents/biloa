@@ -9,6 +9,7 @@ import { fileURLToPath } from "node:url";
 import {
   MAINNET,
   type SwapOrder,
+  claimGasCost,
   type TakerBase,
   finishToCore,
   finishToElysium,
@@ -81,11 +82,15 @@ async function bounded(t: TakerBase, dir: "toElysium" | "toCore", usdc: string, 
     const order: SwapOrder = { dir, token: MAINNET.usdc, usdc, maxAmount: max };
     return { order, offers: offers.filter((o) => BigInt(o.quote.amount) <= max), refused };
   }
-  const net = netOfFee(amount);
+  // A wallet short of the claim's gas takes only LPs that send it when they lock.
+  const hasGas = (await t.publicClient.getBalance({ address: me(t) })) >= (await claimGasCost(t.publicClient));
+  const usable = hasGas ? offers : offers.filter((o) => o.quote.gasDrop === true);
+  if (!usable.length) throw new Error("the wallet holds no HYPE for the claim on Elysium and no LP offering this swap sends it");
+  const net = netOfFee(BigInt(usable[0]!.quote.amount));
   if (!limit && net * 10_000n < par * (10_000n - PAR_BPS)) throw new Error(`the best LP pays ${formatUnits(net, 6)} USDC on Elysium for ${usdc}; pass limit to accept less than 1% under`);
   const min = limit ? parseUnits(limit, 6) : net;
   const order: SwapOrder = { dir, token: MAINNET.usdc, usdc, minNet: min };
-  return { order, offers: offers.filter((o) => netOfFee(BigInt(o.quote.amount)) >= min), refused };
+  return { order, offers: usable.filter((o) => netOfFee(BigInt(o.quote.amount)) >= min), refused };
 }
 
 /** One open swap, tried until its journal record is final; each swap keeps its own pace. */

@@ -5,11 +5,11 @@ import { closeSync, existsSync, fstatSync, openSync, readFileSync, readSync, sta
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { MAINNET, REGISTRY_ABI, elysiumMainnet } from "@biloa/sdk";
+import { MAINNET, REGISTRY_ABI, elysiumMainnet, elysiumTransport } from "@biloa/sdk";
 import { type FileConfig, mustAct, relayEndpoint } from "@biloa/lp";
 import { key, secret } from "@biloa/lp/dist/src/config.js";
 import { holderOf } from "@biloa/lp/dist/src/lock.js";
-import { createPublicClient, http } from "viem";
+import { createPublicClient } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
 import { balances } from "./agent.js";
 import { tail } from "./swaps.js";
@@ -30,10 +30,10 @@ export async function lpStatus(a: Record<string, unknown>): Promise<string> {
   const address = privateKeyToAccount(key(cfg.elysiumKeyFile ?? `${dir}/lp.key`)).address;
   const stateFile = cfg.stateFile ?? `${dir}/lp-state.json`;
   const state = existsSync(stateFile) ? (JSON.parse(readFileSync(stateFile, "utf8")) as { dir: string; stage: string }[]) : [];
+  // The LP's own RPC if it keeps one, with the public RPC behind it.
   const rpcFile = cfg.rpcFile ?? `${dir}/rpc_url`;
-  if (!existsSync(rpcFile)) throw new Error(`the LP in ${dir} has no RPC URL yet; its first run in a terminal sets it`);
-  const url = secret(rpcFile);
-  const client = createPublicClient({ chain: elysiumMainnet(url), transport: http(url) });
+  const url = existsSync(rpcFile) ? secret(rpcFile) : undefined;
+  const client = createPublicClient({ chain: elysiumMainnet(url), transport: elysiumTransport(url) });
   const listed = await client.readContract({ address: MAINNET.registry, abi: REGISTRY_ABI, functionName: "endpointOf", args: [address] });
   // The relay answers whether the LP's link is up; a listing elsewhere is not asked.
   const viaRelay = !!cfg.relay && listed === relayEndpoint(cfg.relay, address);

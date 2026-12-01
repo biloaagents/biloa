@@ -4,11 +4,8 @@
 // by exactly the two swaps. Then lp_status and lp_start on the LP directory given (L3, unlisted and
 // empty): lp_start refuses an LP that is not prepared, and runs a prepared one in the background,
 // unlisted, until this run stops it again.
-import { type ChildProcessWithoutNullStreams, spawn } from "node:child_process";
 import { existsSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
-import { createInterface } from "node:readline";
 import { createInterface as ask } from "node:readline/promises";
-import { join } from "node:path";
 import {
   ACTIVATION_DUST,
   LockState,
@@ -27,10 +24,10 @@ import { key } from "@biloa/lp/dist/src/config.js";
 import { type Address, erc20Abi, formatEther, formatUnits, parseUnits } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
 import { DIR, ELYSIUM_USDC, NET, elysium, fail, keyOf, say } from "./common.js";
+import { Server, clean } from "./mcpclient.js";
 
 type Dir = "toElysium" | "toCore";
 const SWAP = "10";
-const MAIN = join(import.meta.dirname, "../../mcp/dist/src/main.js");
 const AGENT_DIR = `${DIR}/mcp-agent`;
 const JOURNAL = `${AGENT_DIR}/journal.json`;
 const STATE = `${DIR}/mcprun-state.json`;
@@ -41,56 +38,6 @@ const u8 = (v: string) => parseUnits(v, 8);
 const CORE_OUT = u8(SWAP) + u8(NEW_ACCOUNT_FEE) + u8(NEW_ACCOUNT_FEE) + u8(ACTIVATION_DUST);
 const CORE_IN = u8(SWAP);
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
-const clean = (s: string) => s.replace(/\b[a-z]+:\/\/\S+/gi, "[url]");
-
-/** The server as an MCP client starts it: its own process, newline JSON-RPC on stdin and stdout. */
-class Server {
-  private child: ChildProcessWithoutNullStreams;
-  private waiting = new Map<number, (m: { result?: any; error?: { code: number; message: string } }) => void>();
-  private n = 0;
-  constructor() {
-    this.child = spawn(process.execPath, [MAIN], {
-      env: { PATH: process.env.PATH ?? "", HOME: process.env.HOME ?? "/root", BILOA_KEY_FILE: `${DIR}/taker.key`, BILOA_RPC_FILE: "/etc/biloa/rpc_url", BILOA_AGENT_DIR: AGENT_DIR },
-    });
-    createInterface({ input: this.child.stdout }).on("line", (l) => {
-      let m: { id?: number; result?: any; error?: { code: number; message: string } };
-      try {
-        m = JSON.parse(l);
-      } catch {
-        fail(`the server wrote a line that is not JSON-RPC on stdout: ${clean(l).slice(0, 200)}`);
-      }
-      if (typeof m.id === "number") this.waiting.get(m.id)?.(m);
-    });
-    createInterface({ input: this.child.stderr }).on("line", (l) => say(`  server: ${clean(l).slice(0, 300)}`));
-    this.child.on("exit", (code) => this.waiting.size && fail(`the server exited (${code}) with ${this.waiting.size} call(s) unanswered`));
-  }
-  call(method: string, params?: unknown, ms = 180_000): Promise<any> {
-    const id = ++this.n;
-    return new Promise((ok, no) => {
-      const timer = setTimeout(() => no(new Error(`${method} got no answer in ${ms / 1000} s`)), ms);
-      this.waiting.set(id, (m) => {
-        clearTimeout(timer);
-        this.waiting.delete(id);
-        if (m.error) no(new Error(`${method}: ${m.error.code} ${m.error.message}`));
-        else ok(m.result);
-      });
-      this.child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id, method, params })}\n`);
-    });
-  }
-  notify(method: string) {
-    this.child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", method })}\n`);
-  }
-  /** A tool's text, or its error text when `error` is true; anything else fails the run. */
-  async tool(name: string, args: Record<string, unknown>, error = false): Promise<string> {
-    const r = (await this.call("tools/call", { name, arguments: args })) as { content: { type: string; text: string }[]; isError?: boolean };
-    const text = r.content?.[0]?.text ?? "";
-    if (!!r.isError !== error) fail(`${name} ${error ? "should have failed" : "failed"}: ${clean(text).slice(0, 400)}`);
-    return text;
-  }
-  stop() {
-    this.child.stdin.end();
-  }
-}
 
 interface State {
   core0?: string;
@@ -116,7 +63,7 @@ async function main() {
   const t = T.wallet!.account.address;
   const ely = T.publicClient;
   const usdcOf = (a: Address) => ely.readContract({ address: ELYSIUM_USDC, abi: erc20Abi, functionName: "balanceOf", args: [a] });
-  const s = new Server();
+  const s = new Server({ BILOA_KEY_FILE: `${DIR}/taker.key`, BILOA_RPC_FILE: "/etc/biloa/rpc_url", BILOA_AGENT_DIR: AGENT_DIR });
 
   // --- the handshake an MCP client makes, and the five tools ---
   step = "initialize";
@@ -193,6 +140,8 @@ async function main() {
   }
 
   // --- the swaps, one after the other, each followed until it ends ---
+  // Worker log lines already printed, across both swaps.
+  const seen = new Set<string>();
   for (const dir of ["toElysium", "toCore"] as Dir[]) {
     step = `swap ${dir}`;
     let job: { id?: string; state: string; stage?: string; error?: string };
@@ -204,7 +153,6 @@ async function main() {
       job = { state: "journal" };
     }
     // Followed until the swap's record is done and no worker holds the wallet, printing the worker's log.
-    const seen = new Set<string>();
     for (const end = Date.now() + 45 * 60_000; ; await sleep(10_000)) {
       const st = JSON.parse(await s.tool("swap_status", job.id ? { id: job.id } : {}));
       for (const l of st.log as string[]) if (!seen.has(l)) seen.add(l) && say(`  worker: ${clean(l).slice(0, 300)}`);

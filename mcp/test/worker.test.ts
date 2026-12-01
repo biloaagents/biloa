@@ -19,10 +19,10 @@ function agentDir() {
 const job = (kind: string, id: string) => JSON.stringify({ id, kind, direction: "toCore", usdc: "10", started: new Date().toISOString(), state: "running" });
 const readJob = (dir: string, id: string) => JSON.parse(readFileSync(join(dir, "jobs", `${id}.json`), "utf8"));
 
-test("a worker that cannot reach the chain records the failure, shows no URL and lets go of the wallet", () => {
+test("a worker that cannot set up its chain client records the failure, shows no URL and lets go of the wallet", () => {
   const dir = agentDir();
   const r = spawnSync(process.execPath, [WORKER, job("finish", "aaaaaaaaaaaa")], {
-    env: { PATH: process.env.PATH ?? "", HOME: dir, BILOA_AGENT_DIR: dir, BILOA_RPC_URL: "https://127.0.0.1:9/v2/SECRETKEY123" },
+    env: { PATH: process.env.PATH ?? "", HOME: dir, BILOA_AGENT_DIR: dir, BILOA_RPC_URL: "http://127.0.0.1:9/v2/SECRETKEY123" },
     encoding: "utf8",
   });
   assert.equal(r.status, 1);
@@ -41,7 +41,7 @@ test("a second process never takes a wallet another one holds", async () => {
     writeFileSync(join(dir, "lp.pid"), `${sleeper.pid}\n`, { mode: 0o600 });
     assert.equal(holderOf(dir), sleeper.pid);
     const r = spawnSync(process.execPath, [WORKER, job("swap", "bbbbbbbbbbbb")], {
-      env: { PATH: process.env.PATH ?? "", HOME: dir, BILOA_AGENT_DIR: dir, BILOA_RPC_URL: "https://127.0.0.1:9/x" },
+      env: { PATH: process.env.PATH ?? "", HOME: dir, BILOA_AGENT_DIR: dir, BILOA_RPC_URL: "http://127.0.0.1:9/x" },
       encoding: "utf8",
     });
     assert.equal(r.status, 3);

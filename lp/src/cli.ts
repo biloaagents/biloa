@@ -20,10 +20,12 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   Clock,
+  ELYSIUM_PUBLIC_RPC,
   LOCK_ABI,
   NEW_ACCOUNT_FEE,
   REGISTRY_ABI,
   checkEndpoint,
+  elysiumTransport,
   endpointBase,
   heldUsdc,
   info,
@@ -297,8 +299,8 @@ function clients(p: Paths) {
   const k = key(`${p.dir}/lp.key`);
   return {
     account: privateKeyToAccount(k),
-    publicClient: createPublicClient({ chain, transport: http(url) }),
-    wallet: createWalletClient({ account: privateKeyToAccount(k), chain, transport: http(url) }),
+    publicClient: createPublicClient({ chain, transport: elysiumTransport(url) }),
+    wallet: createWalletClient({ account: privateKeyToAccount(k), chain, transport: elysiumTransport(url) }),
   };
 }
 type Clients = ReturnType<typeof clients>;
@@ -347,12 +349,15 @@ async function reachable(p: Paths, endpoint: string): Promise<string> {
   return why;
 }
 
-/** Keeps the Elysium RPC URL, checked first, as a secret (provider URLs carry an API key). */
+/**
+ * Keeps the Elysium RPC URL, checked first, as a secret (provider URLs carry an API key). Enter
+ * keeps the public RPC; an own one is asked first and the public RPC backs it up.
+ */
 async function keepRpc(p: Paths, rpcFrom?: string) {
   const rpcFile = `${p.dir}/rpc_url`;
   while (!existsSync(rpcFile)) {
     // --rpc-file reads it from a file this machine already keeps (0600), so it is never pasted.
-    const url = rpcFrom ? secret(rpcFrom) : await ask("Elysium mainnet RPC URL, e.g. from Alchemy (hidden)", { hidden: true });
+    const url = rpcFrom ? secret(rpcFrom) : (await ask("Elysium mainnet RPC URL with your API key, e.g. from Alchemy (hidden), or Enter for the public RPC", { hidden: true })) || ELYSIUM_PUBLIC_RPC;
     if (rpcFrom) rpcFrom = undefined;
     if (!/^https:\/\/\S+$/.test(url)) {
       say("  the RPC URL must start with https://; try again");

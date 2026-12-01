@@ -29,7 +29,7 @@ import { errorText } from "./rpc.js";
 
 export type Dir = "toElysium" | "toCore";
 export const FINAL = ["done", "refunded", "abandoned", "lost", "unconfirmed"];
-/** Elysium gas a swap needs at least: an approval and a lock for toCore, the claim for toElysium. */
+/** Elysium gas a toCore swap needs at least: an approval and a lock. A toElysium claim's gas the LP sends when short. */
 const MIN_GAS = parseEther("0.001");
 /** How long a swap call answers within, counted from the call (MCP clients often time out at 60 s). */
 const ANSWER_MS = 40_000;
@@ -92,7 +92,7 @@ function describe(dir: Dir, usdc: string, o: Offer) {
   const amount = BigInt(o.quote.amount);
   return dir === "toCore"
     ? { lp: o.lp, payElysiumUsdc: formatUnits(amount, 6), receiveHyperCoreUsdc: usdc, alsoPaysHyperCoreUsdc: formatUnits(parseUnits(NEW_ACCOUNT_FEE, 6) + parseUnits(ACTIVATION_DUST, 6), 6) }
-    : { lp: o.lp, payHyperCoreUsdc: usdc, alsoPaysHyperCoreUsdc: NEW_ACCOUNT_FEE, receiveElysiumUsdc: formatUnits(netOfFee(amount), 6) };
+    : { lp: o.lp, payHyperCoreUsdc: usdc, alsoPaysHyperCoreUsdc: NEW_ACCOUNT_FEE, receiveElysiumUsdc: formatUnits(netOfFee(amount), 6), sendsClaimGas: o.quote.gasDrop === true };
 }
 
 /**
@@ -108,7 +108,7 @@ export async function preCheck(t: TakerBase, dir: Dir, usdc: string, switching: 
     const what = dir === "toElysium" ? `${usdc} plus ${NEW_ACCOUNT_FEE} for the escrow account` : "1.01 to open the escrow";
     throw new Error(`the wallet holds ${formatUnits(core, 8)} USDC it can send on HyperCore (perp${switching ? " and spot" : ""}); this swap needs ${what}`);
   }
-  if (gas < MIN_GAS) throw new Error(`the wallet holds less than 0.001 HYPE on Elysium, which pays the gas of ${dir === "toCore" ? "the lock" : "the claim"}`);
+  if (dir === "toCore" && gas < MIN_GAS) throw new Error("the wallet holds less than 0.001 HYPE on Elysium, which pays the gas of the approval and the lock");
 }
 
 export async function quote(a: Record<string, unknown>): Promise<string> {

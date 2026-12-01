@@ -9,6 +9,7 @@ import {
   type Transport,
   type WalletClient,
   encodeAbiParameters,
+  encodeFunctionData,
   erc20Abi,
   hashTypedData,
   keccak256,
@@ -64,6 +65,17 @@ export const HYPE = "0x0000000000000000000000000000000000000000" as const;
 export const FEE_BPS = 3n;
 /** Seconds a signed lock must leave its payee to claim (BiloaLock.MIN_CLAIM_WINDOW). */
 export const MIN_CLAIM_WINDOW = 120n;
+/**
+ * Gas a payee's claim on Elysium may take: claimSafely sends the claim with twice its estimate and
+ * may first send transactions of nothing for a fresh block. The claim's estimate was about 96,000
+ * on Elysium testnet; an Arbitrum Orbit chain adds its parent chain's data cost to the gas units,
+ * so this leaves room several times over.
+ */
+export const CLAIM_GAS = 1_000_000n;
+/** HYPE a claim needs at the chain's fee cap now: what the payee must hold to claim. */
+export async function claimGasCost(client: PublicClient): Promise<bigint> {
+  return CLAIM_GAS * (await client.estimateFeesPerGas()).maxFeePerGas;
+}
 const HALF_N = 0x7fffffffffffffffffffffffffffffff5d576e7357a4501ddfe92f46681b20a0n;
 
 export enum LockState {
@@ -260,9 +272,14 @@ export async function claimSafely(
   if (netOfFee(info.amount) < expect.minNet) throw new Error("lock pays less than agreed");
   // Sent within the caller's one-at-a-time queue, so the extra transaction cannot race a claim.
   const head = await freshHead(client, () => selfTx(client, wallet), maxHeadLagSeconds);
-  const local = nowSeconds();
-  const now = head.timestamp > local ? head.timestamp : local;
-  if (now + marginSeconds >= info.deadline) throw new Error("too close to the deadline to claim safely");
+  // The chain's time as best known: its head, moved on by the local clock since it was read.
+  const readAt = nowSeconds();
+  const now = () => {
+    const local = nowSeconds();
+    const chain = head.timestamp + (local - readAt);
+    return chain > local ? chain : local;
+  };
+  if (now() + marginSeconds >= info.deadline) throw new Error("too close to the deadline to claim safely");
   const { request } = await client.simulateContract({
     account: wallet.account,
     address: lock,
@@ -271,7 +288,19 @@ export async function claimSafely(
     args: [id, BigInt(secret)],
   });
   const gas = await client.estimateContractGas(request);
-  return wallet.writeContract({ ...request, gas: gas * 2n });
+  // Signed here, then checked against the deadline once more just before it is sent: the calls
+  // above may take long on a slow RPC, and a claim landing after the deadline reverts with the
+  // secret in its calldata, which hands the counterparty both sides.
+  const prepared = await wallet.prepareTransactionRequest({
+    account: wallet.account,
+    to: lock,
+    data: encodeFunctionData({ abi: LOCK_ABI, functionName: "claim", args: [id, BigInt(secret)] }),
+    gas: gas * 2n,
+    chain: wallet.chain,
+  });
+  const signed = await wallet.signTransaction(prepared as Parameters<typeof wallet.signTransaction>[0]);
+  if (now() + marginSeconds >= info.deadline) throw new Error("too close to the deadline to claim safely");
+  return client.sendRawTransaction({ serializedTransaction: signed });
 }
 
 /** Reads events in block ranges the RPC accepts: a refused range is halved, down to one block. */

@@ -28,6 +28,7 @@ import {
   LockState,
   MIN_CLAIM_WINDOW,
   approveAndLock,
+  claimGasCost,
   claimSafely,
   freshHead,
   headIsStale,
@@ -172,6 +173,8 @@ export interface ToCoreRecord {
   claimSent?: boolean;
   /** When the taker saw the escrow converted (escrowReady); the claim is sent MULTISIG_SETTLE_MS later. */
   readyAt?: number;
+  /** Which of the claim's nonces is sent next: a later run goes on from there, not from the first. */
+  claimTry?: number;
 }
 
 export interface ToElysiumRecord {
@@ -315,6 +318,7 @@ function readQuote(raw: unknown, req: QuoteRequest, now: number, limits: typeof 
     },
     refundNonce: field(raw, "refundNonce", isNonce),
   };
+  if (req.dir === "toElysium" && raw && typeof raw === "object" && "gasDrop" in raw) q.gasDrop = field(raw, "gasDrop", (v) => typeof v === "boolean");
   if (req.dir === "toCore") {
     q.escrow = field(raw, "escrow", isAddr);
     q.point = field(raw, "point", isHex(33));
@@ -470,7 +474,9 @@ export async function finishToCore(cfg: TakerBase, rec: ToCoreRecord): Promise<s
         // Past the deadline the lock can only be refunded; a lock that never landed stays None.
         // A fresh block is past the deadline too, so the refund's gas estimate sees it expired.
         await freshHead(cfg.publicClient, poke(cfg));
-        if ((await readLock(cfg.publicClient, cfg.lock, rec.lockId)).state === LockState.None) {
+        // Read twice, 10 s apart: one node behind the others must not make a lock look absent.
+        const none = async () => (await readLock(cfg.publicClient, cfg.lock, rec.lockId)).state === LockState.None;
+        if ((await none()) && (await sleep(10_000), await none())) {
           set("abandoned");
           return "abandoned";
         }
@@ -496,7 +502,7 @@ export async function finishToCore(cfg: TakerBase, rec: ToCoreRecord): Promise<s
   // same one; past WAIT_LIMIT_MS a later run takes over.
   await sleep((rec.readyAt ?? Date.now()) + (cfg.settleMs ?? MULTISIG_SETTLE_MS) - Date.now());
   const waitEnd = Date.now() + WAIT_LIMIT_MS;
-  for (let k = 0; ; ) {
+  for (let k = rec.claimTry ?? 0; ; ) {
     const claim = sendUsdc(cfg.network, core.address, rec.usdc, nonces[k % nonces.length]!);
     const lpSig = complete(presigs[k % nonces.length]!, secret, innerDigest(claim, rec.escrow, core.address), rec.lpCore);
     const own = await signInner(core, claim, rec.escrow, core.address);
@@ -517,7 +523,7 @@ export async function finishToCore(cfg: TakerBase, rec: ToCoreRecord): Promise<s
       const wait = isWait(e);
       if (isRefusal(e) && !wait) throw e;
       if (wait && Date.now() > waitEnd) throw e;
-      if (wait) k++;
+      if (wait) saveRecord(cfg.journal, Object.assign(rec, { claimTry: ++k }));
       cfg.log(`claim submit: ${String(e).slice(0, 200)}; retrying${wait ? ` with nonce ${nonces[k % nonces.length]}` : ""}`);
       await sleep(wait ? CLAIM_RETRY_MS : 3_000);
     }
@@ -546,6 +552,10 @@ export async function swapToElysium(cfg: TakerConfig, o: { token: Address; usdc:
 export async function takeToElysium(cfg: TakerConfig, q: Quote, o: { token: Address; minNet: bigint }): Promise<string> {
   if (q.dir !== "toElysium" || q.token.toLowerCase() !== o.token.toLowerCase()) throw new NotTaken("quote is for another swap");
   if (netOfFee(BigInt(q.amount)) < o.minNet) throw new NotTaken("quote pays less than the minimum");
+  // The taker sends the claim itself: it holds the gas, or the LP sends it when it locks.
+  if (!q.gasDrop && (await cfg.publicClient.getBalance({ address: cfg.elysium.account.address })) < (await claimGasCost(cfg.publicClient))) {
+    throw new NotTaken("the wallet lacks HYPE for the claim and this LP sends none");
+  }
   const rec = await openToElysium(cfg, q, o.token, o.minNet);
   if (rec.stage !== "funded") return finishToElysium(cfg, rec);
 

@@ -53,15 +53,17 @@ test("initialize agrees on a protocol version and lists the five tools", async (
 });
 
 test("bad calls come back as errors, a tool's own failure as a tool error", async () => {
-  const s = start();
+  // An RPC URL that is not https: refused before anything is asked of the chain.
+  const s = start({ BILOA_RPC_URL: "http://127.0.0.1:9" });
   try {
     assert.equal((await s.call("resources/list")).error.code, -32601);
     assert.equal((await s.call("tools/call", { name: "nope", arguments: {} })).error.code, -32602);
     const bad = await s.call("tools/call", { name: "swap", arguments: { direction: "toCore", usdc: "1.1234567" } });
     assert.equal(bad.result.isError, true);
     assert.match(bad.result.content[0].text, /at most 6 decimals/);
-    const noRpc = await s.call("tools/call", { name: "quote", arguments: { direction: "toElysium", usdc: "10" } });
-    assert.match(noRpc.result.content[0].text, /set BILOA_RPC_URL/);
+    const badRpc = await s.call("tools/call", { name: "quote", arguments: { direction: "toElysium", usdc: "10" } });
+    assert.equal(badRpc.result.isError, true);
+    assert.match(badRpc.result.content[0].text, /must be an Elysium mainnet RPC URL starting with https/);
     const lp = await s.call("tools/call", { name: "lp_start", arguments: {} });
     assert.match(lp.result.content[0].text, /not prepared.*npx @biloa\/lp start/s);
   } finally {
