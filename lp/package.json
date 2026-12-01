@@ -2,14 +2,38 @@
   "name": "@biloa/lp",
   "version": "0.1.0",
   "description": "Biloa LP agent: quotes and settles swaps between Elysium and HyperCore",
+  "keywords": [
+    "biloa",
+    "liquidity-provider",
+    "atomic-swap",
+    "hyperliquid",
+    "hypercore",
+    "elysium",
+    "ai-agents"
+  ],
+  "homepage": "https://github.com/biloaagents/biloa#readme",
+  "bugs": {
+    "url": "https://github.com/biloaagents/biloa/issues"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/biloaagents/biloa.git",
+    "directory": "lp"
+  },
   "license": "MIT",
+  "author": "Biloa Agents",
   "type": "module",
-  "private": true,
+  "bin": {
+    "biloa-lp": "dist/src/cli.js"
+  },
+  "files": [
+    "dist/src"
+  ],
   "engines": {
     "node": ">=22"
   },
-  "bin": {
-    "biloa-lp": "dist/src/cli.js"
+  "publishConfig": {
+    "access": "public"
   },
   "scripts": {
     "build": "tsc -p tsconfig.json",

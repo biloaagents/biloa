@@ -107,8 +107,11 @@ export async function activateEscrow(o: { network: Network; funder: LocalAccount
 export const isStandard = async (network: Network, user: Address) =>
   (await info(network, { type: "userAbstraction", user: user.toLowerCase() })) === "disabled";
 
-/** Puts an account in standard mode and moves its free spot USDC to perp, signed by its own key. */
-async function toStandardPerp(network: Network, key: Hex, clock: Clock) {
+/**
+ * Puts an account in standard mode and moves its free spot USDC to perp, signed by its own key.
+ * Escrows go through it; a taker calls it once on its own HyperCore account before swapping.
+ */
+export async function toStandardPerp(network: Network, key: Hex, clock: Clock) {
   const account = privateKeyToAccount(key);
   if (!(await isStandard(network, account.address))) {
     const mode = setStandardMode(network, account.address, clock.now());

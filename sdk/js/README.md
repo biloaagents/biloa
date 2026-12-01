@@ -1,0 +1,100 @@
+# @biloa/sdk
+
+TypeScript SDK for [Biloa Agents](https://github.com/biloaagents/biloa). It swaps USDC between HyperCore (Hyperliquid) and Elysium in one atomic step. No custodian holds the funds and no bridge sits in between.
+
+An agent asks the LPs listed on chain for quotes, picks the best one, and the swap settles on both chains or on neither.
+
+## How a swap settles
+
+Every swap is bound to one secret.
+
+- The HyperCore side sits in a fresh 2-of-2 multisig escrow, native to HyperCore, shared by the taker and the LP.
+- The Elysium side sits in BiloaLock.
+- Claiming one side reveals the secret, and that secret completes the ECDSA adaptor signature that claims the other side. So when one party is paid, the other can always take its side too.
+- If a swap stalls, both sides go back to where they came from: the lock refunds after its deadline, and the escrow refunds through a transfer signed in advance.
+
+LPs are listed in BiloaRegistry. The SDK asks the listed LPs for quotes (up to 200 of them, within 8 seconds by default) and ranks the offers by price and by each LP's record in BiloaLock. The record only counts locks the LP signed itself.
+
+## Install
+
+```sh
+npm install @biloa/sdk viem
+```
+
+Node.js 22 or later. The package is ESM and ships its signing core as WebAssembly.
+
+## Swap
+
+```ts
+import { Clock, MAINNET, elysiumMainnet, swapBest, toStandardPerp } from "@biloa/sdk";
+import { type Hex, createPublicClient, createWalletClient, http, parseUnits } from "viem";
+import { privateKeyToAccount } from "viem/accounts";
+
+const rpc = process.env.ELYSIUM_RPC_URL!;
+const chain = elysiumMainnet(rpc);
+const account = privateKeyToAccount(process.env.ELYSIUM_KEY as Hex);
+
+const taker = {
+  network: MAINNET.network,
+  // HyperCore key that signs the escrow; keep it for Biloa swaps only.
+  coreKey: process.env.HYPERCORE_KEY as Hex,
+  elysium: createWalletClient({ account, chain, transport: http(rpc) }),
+  publicClient: createPublicClient({ chain, transport: http(rpc) }),
+  lock: MAINNET.lock,
+  clock: await Clock.of(MAINNET.network),
+  log: (line: string) => console.log(line),
+  // Escrow keys and secrets of every swap. Keep it, and keep it private.
+  journal: "./biloa-journal.json",
+};
+
+// Swaps pay from HyperCore perp in standard mode. Run once; it does nothing when already set.
+await toStandardPerp(MAINNET.network, taker.coreKey, taker.clock);
+
+// 10 USDC from HyperCore to Elysium; at least 9.95 USDC must arrive.
+const out = await swapBest(
+  taker,
+  { dir: "toElysium", token: MAINNET.usdc, usdc: "10", minNet: parseUnits("9.95", 6) },
+  { registry: MAINNET.registry },
+);
+console.log(out.result, out.lp); // "swapped" or "refunded", and the LP that took it
+```
+
+To swap the other way, from Elysium to HyperCore, pass `{ dir: "toCore", token: MAINNET.usdc, usdc: "10", maxAmount: parseUnits("10.05", 6) }`. Here `maxAmount` caps what the taker pays on Elysium. A swap in this direction can also end `"abandoned"`, when the lock never landed on Elysium and nothing was paid there, or `"unconfirmed"`, when a restart finds the escrow already emptied by the claim it sent before.
+
+## Resume after a crash
+
+Before the swap amount leaves the taker, everything needed to finish or refund the swap is in its journal. If a process stops in the middle of a swap, run this on the next start. It finishes each open swap on chain and does not need the LP.
+
+```ts
+import { resumeSwaps } from "@biloa/sdk";
+
+for (const r of await resumeSwaps(taker)) console.log(r.id, r.result);
+```
+
+## What the taker needs
+
+- USDC on HyperCore, on perp in standard mode (`toStandardPerp` sets this up): the amount of each swap to Elysium, and 1.01 USDC to open the escrow of each swap to HyperCore.
+- USDC on Elysium, for swaps to HyperCore.
+- A little HYPE on Elysium for gas.
+- An Elysium RPC URL.
+
+Each swap also pays HyperCore's 1 USDC activation fee for its new escrow account. BiloaLock takes a protocol fee of 3 bps when a lock is claimed, and a single swap is capped at 1,000 USDC.
+
+## Mainnet contracts
+
+| | Address |
+| --- | --- |
+| Chain | Elysium, chain ID 99901 |
+| BiloaLock | `0xB0cE75b7485674dA15f331247CBb388529638Fa2` |
+| BiloaRegistry | `0x34e1a121f8a9FbfBCb0516E580dd76aC6c46e1dA` |
+| USDC | `0xb47c4C8F73F009CC0C0d3f92B388d13E293F0B65` |
+
+The SDK exports these as `MAINNET`. Both contracts are verified on [elysium.kinetiq.xyz](https://elysium.kinetiq.xyz).
+
+## Run an LP
+
+[`@biloa/lp`](https://www.npmjs.com/package/@biloa/lp) sets up an LP agent with one command: wallet, funding, services and listing.
+
+## License
+
+MIT

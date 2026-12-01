@@ -352,7 +352,7 @@ async function setup(p: Paths, rpcFrom?: string) {
       process.execPath, "--input-type=module", "-e", `await import(${JSON.stringify(join(HERE, "run.js"))})`],
     { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] },
   );
-  if (sandbox.status !== 0) stop(`the service's sandbox cannot load the agent from ${HERE} (node and the package must not live under /home): ${(sandbox.stderr.trim().split("\n")[0] ?? "").slice(0, 160)}`);
+  if (sandbox.status !== 0) stop(`the service's sandbox cannot load the agent from ${HERE} (node and the package must not live under /home or /root): ${(sandbox.stderr.trim().split("\n")[0] ?? "").slice(0, 160)}`);
 
   mkdirSync(p.dir, { recursive: true, mode: 0o700 });
   if (statSync(p.dir).mode & 0o077) stop(`${p.dir} must be 0700`);
@@ -757,8 +757,19 @@ async function withdraw(p: Paths, toArg: string | undefined) {
   else say("BILOA_LP_WITHDRAW_OK the LP is off; what is left above is gas dust");
 }
 
+const USAGE = `biloa-lp setup  [--name NAME] [--rpc-file FILE]   wallet, settings, public URL, funding, services, listing
+biloa-lp fund   [--name NAME]   moves HyperCore USDC to Elysium again
+biloa-lp status [--name NAME]   service, listing, public URL and balances
+biloa-lp unlist [--name NAME]   leaves BiloaRegistry
+biloa-lp withdraw <address> [--name NAME]   after unlist: sends all the LP's funds to <address>
+biloa-lp start <config.json>   runs the agent in the foreground (what the service runs)`;
+
 async function main() {
   const [cmd, ...rest] = process.argv.slice(2);
+  if (cmd === "--help" || cmd === "-h" || cmd === "help") return console.log(USAGE);
+  if (cmd === "--version" || cmd === "-v") {
+    return console.log((JSON.parse(readFileSync(join(HERE, "../../package.json"), "utf8")) as { version: string }).version);
+  }
   if (cmd === "start") return runLp(rest[0] ?? stop("usage: biloa-lp start <config.json>"));
   const i = rest.indexOf("--name");
   const p = paths(i >= 0 ? (rest[i + 1] ?? stop("--name needs a value")) : "biloa-lp");
@@ -777,7 +788,7 @@ async function main() {
   else if (cmd === "unlist") await unlist(p);
   else if (cmd === "withdraw") await withdraw(p, rest.find((x, j) => !x.startsWith("--") && rest[j - 1] !== "--name"));
   else {
-    say("usage: biloa-lp setup|fund|status|unlist [--name NAME] | biloa-lp withdraw <address> [--name NAME] | biloa-lp start <config.json>");
+    console.log(USAGE);
     process.exitCode = 2;
   }
   await resume(true);

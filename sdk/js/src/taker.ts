@@ -226,7 +226,7 @@ const units = (v: string) => parseUnits(v, 8);
 const sending = new WeakMap<object, Promise<unknown>>();
 
 /** Sends one Elysium transaction at a time per wallet and waits for it to be mined. */
-function serialTx(cfg: TakerConfig, fn: () => Promise<Hex | null>): Promise<Hex | null> {
+function serialTx(cfg: TakerBase, fn: () => Promise<Hex | null>): Promise<Hex | null> {
   const send = async () => {
     const hash = await fn();
     if (!hash) return null; // nothing to send after all
@@ -240,7 +240,7 @@ function serialTx(cfg: TakerConfig, fn: () => Promise<Hex | null>): Promise<Hex 
 }
 
 /** A transaction of nothing in the taker's queue: a new block on an idle chain. */
-const poke = (cfg: TakerConfig) => () =>
+const poke = (cfg: TakerBase) => () =>
   serialTx(cfg, async () =>
     (await headIsStale(cfg.publicClient)) ? cfg.elysium.sendTransaction({ to: cfg.elysium.account.address, value: 0n }) : null,
   );
@@ -433,7 +433,7 @@ export async function takeToCore(cfg: TakerConfig, q: Quote, o: { token: Address
 }
 
 /** Waits for the LP's claim and takes the escrow, or refunds the lock after its deadline. */
-export async function finishToCore(cfg: TakerConfig, rec: ToCoreRecord): Promise<string> {
+export async function finishToCore(cfg: TakerBase, rec: ToCoreRecord): Promise<string> {
   const core = privateKeyToAccount(cfg.coreKey);
   const set = (stage: ToCoreRecord["stage"]) => saveRecord(cfg.journal, Object.assign(rec, { stage }));
   if (rec.stage === "locking") {
@@ -607,7 +607,7 @@ export async function openToElysium(
 }
 
 /** Claims the LP's lock, or brings the escrow back: at once if it was never converted, else after τ. */
-export async function finishToElysium(cfg: TakerConfig, rec: ToElysiumRecord): Promise<string> {
+export async function finishToElysium(cfg: TakerBase, rec: ToElysiumRecord): Promise<string> {
   const core = privateKeyToAccount(cfg.coreKey);
   const set = (stage: ToElysiumRecord["stage"]) => saveRecord(cfg.journal, Object.assign(rec, { stage }));
   if (rec.stage === "opening") {
@@ -665,8 +665,8 @@ export async function finishToElysium(cfg: TakerConfig, rec: ToElysiumRecord): P
   return "refunded";
 }
 
-/** Finishes every swap in the journal that a crash or an error left open. */
-export async function resumeSwaps(cfg: TakerConfig): Promise<{ id: string; result: string }[]> {
+/** Finishes every swap in the journal that a crash or an error left open, on chain: the LP is not needed. */
+export async function resumeSwaps(cfg: TakerBase): Promise<{ id: string; result: string }[]> {
   const open = readJournal(cfg.journal).filter((r): r is ToCoreRecord | ToElysiumRecord => r.dir !== "signing" && !FINAL.includes(r.stage));
   const done = await Promise.allSettled(open.map((r) => (r.dir === "toCore" ? finishToCore(cfg, r) : finishToElysium(cfg, r))));
   return done.map((d, i) => ({ id: open[i]!.id, result: d.status === "fulfilled" ? d.value : `failed: ${String(d.reason).slice(0, 200)}` }));
