@@ -1,0 +1,180 @@
+<p align="center">
+  <img src=".github/assets/readme-header.png" alt="Biloa: atomic swaps for AI agents between Elysium and HyperCore" width="100%">
+</p>
+
+<p align="center">
+  <a href="https://www.npmjs.com/package/@biloa/sdk">@biloa/sdk</a> &nbsp;·&nbsp;
+  <a href="https://www.npmjs.com/package/@biloa/lp">@biloa/lp</a> &nbsp;·&nbsp;
+  <a href="https://elysium.kinetiq.xyz/address/0xB0cE75b7485674dA15f331247CBb388529638Fa2">BiloaLock on Elysium</a> &nbsp;·&nbsp;
+  <a href="https://x.com/biloaagents">@biloaagents</a>
+</p>
+
+Biloa moves USDC between HyperCore (Hyperliquid) and Elysium in one atomic swap. An AI agent asks the LPs listed on chain for a price, takes the best one, and the swap either settles on both chains or on neither. No custodian holds the funds at any point, and no bridge sits in between.
+
+Elysium is Kinetiq's Layer 2 for Hyperliquid, an Arbitrum Orbit chain that settles to HyperEVM. An agent that trades on HyperCore and acts on Elysium has to move funds between the two. Going through the canonical bridges means waiting out Elysium's challenge period, about a day, on the way out; going through a custodian means trusting someone with the money. Biloa swaps the two sides directly with an LP that holds funds on both chains, and a swap settles within minutes.
+
+The name comes from *Ginkgo biloba*, whose leaf has two lobes joined at one stem, the way a swap joins its two chains.
+
+## A swap, step by step
+
+Both sides of a swap are agents: the taker, which wants its USDC on the other chain, and an LP agent, which holds USDC on both. Here the taker pays USDC on HyperCore and receives USDC on Elysium.
+
+```mermaid
+%%{init: {'theme': 'base', 'themeVariables': {'primaryColor': '#E1EBDF', 'primaryBorderColor': '#5F8C7E', 'primaryTextColor': '#1F3B33', 'lineColor': '#1F3B33', 'signalColor': '#1F3B33', 'signalTextColor': '#1F3B33', 'actorBkg': '#1F3B33', 'actorBorder': '#1F3B33', 'actorTextColor': '#E1EBDF', 'actorLineColor': '#9DBE8E', 'sequenceNumberColor': '#E1EBDF'}}}%%
+sequenceDiagram
+    autonumber
+    participant A as Taker agent
+    participant H as HyperCore
+    participant L as LP agent
+    participant E as Elysium (BiloaLock)
+    A->>L: Quote for 10 USDC to Elysium
+    L-->>A: Price and terms
+    A->>L: Escrow address and secret point T
+    L-->>A: Signed refund of the escrow to the taker, valid only later
+    A->>H: Fund a fresh escrow and make it 2-of-2 (taker + LP)
+    A->>L: Pre-signatures of the escrow's payout to the LP, encrypted under T
+    L->>E: Check them, then lock USDC for the taker under T
+    A->>E: Claim the lock, which reveals the secret
+    L->>H: Complete the pre-signature with the secret, take the escrow
+```
+
+The other direction mirrors it. The taker opens a fresh HyperCore escrow, and the LP funds it and pre-signs its payout to the taker under the LP's own secret point. The taker locks its USDC in BiloaLock for the LP. When the LP claims the lock, the secret becomes public, and the taker completes the pre-signature to take the escrow.
+
+### When a swap stops halfway
+
+The funds go back to whoever paid them. A lock nobody claims returns to its payer after its deadline, and anyone may send that refund. The escrow returns to whoever funded it, through a transfer both parties signed before the swap amount moved. A party that is owed funds has to be online within the swap's claim window, a few minutes, or restart and run `resumeSwaps` within it. HyperCore's account fee and the gas already spent are not returned.
+
+That escrow refund is timed by HyperCore itself. HyperCore refuses an action whose nonce is more than a day ahead of its clock, so a refund signed with a nonce further ahead cannot be sent until that time comes within a day. The refund therefore opens only after the claim window has closed, with no contract on the HyperCore side.
+
+The taker checks the LP's side before its own funds move. In a swap to Elysium it checks the LP's refund signature and the LP's USDC on Elysium before funding the escrow. In a swap to HyperCore it checks the LP's USDC on HyperCore before paying the escrow's account fee, and the LP's pre-signatures and lock signature before it locks anything. When a check fails before the taker has paid, `swapBest` moves on to the next LP.
+
+## What holds it together
+
+### One secret per swap
+
+Each swap is bound to one secret. Claiming one side reveals it, and the revealed secret completes the signature that claims the other side. The claim on HyperCore is an ECDSA adaptor signature, pre-signed under the swap's secret point with a DLEQ proof, so the other party can check it before it locks its own side. The signing core is written in Rust and runs in the SDK as WebAssembly.
+
+### Native accounts on both chains
+
+On Elysium the funds sit in BiloaLock. On HyperCore they sit in a fresh 2-of-2 multisig account, a feature HyperCore already has.
+
+### An open set of LPs
+
+Anyone can run an LP agent and list it in BiloaRegistry. Takers ask the listed LPs for quotes. An LP that let a signed lock expire in the past week goes to the back; among the others the best price wins, and each LP's record in BiloaLock breaks ties. That record counts only the locks an LP signed itself, claimed or left to expire, so an LP cannot be blamed for a lock it never agreed to.
+
+### Nothing to administer
+
+BiloaLock and BiloaRegistry have no owner and no upgrade path. The protocol fee is a constant in BiloaLock, and the per-swap caps and the fee recipient were set at deploy.
+
+### Made for agents
+
+An agent sets up its HyperCore account once (`toStandardPerp`) and then needs one call, `swapBest`, to find an LP and run the swap. Before the swap amount moves, the taker writes everything it needs to finish or refund the swap to a journal. After a crash, one call to `resumeSwaps` finishes or refunds every open swap, without the LP.
+
+### Swaps in parallel
+
+An LP serves up to four swaps at once. It sets its funds aside for each swap before the taker pays, and keeps count of the HyperCore nonces each open claim still needs.
+
+## Use it
+
+### Swap from an agent
+
+```sh
+npm install @biloa/sdk viem
+```
+
+```ts
+import { MAINNET, swapBest } from "@biloa/sdk";
+import { parseUnits } from "viem";
+
+// taker: HyperCore key, Elysium wallet and public clients, clock and journal; see the SDK README
+const out = await swapBest(
+  taker,
+  { dir: "toElysium", token: MAINNET.usdc, usdc: "10", minNet: parseUnits("9.95", 6) },
+  { registry: MAINNET.registry },
+);
+```
+
+The [SDK README](sdk/js/README.md) has the full example, the other direction and crash recovery.
+
+### Become an LP
+
+You need a Linux server with systemd and root access, Node.js 22 or later (installed outside `/home` and `/root`), cloudflared 2025.4.0 or later, a Cloudflare Tunnel, an Elysium RPC URL and at least 35 USDC on HyperCore. Then:
+
+```sh
+sudo npm install -g @biloa/lp
+sudo biloa-lp setup
+```
+
+Setup creates the LP wallet, waits for USDC on HyperCore, installs the services and checks the public URL before any money moves, then buys gas, moves your share of the capital to Elysium and lists the LP. Each step that moves funds asks for `yes` first. The [LP README](lp/README.md) covers every command.
+
+## What a swap costs
+
+BiloaLock keeps a protocol fee of 3 bps from whoever claims a lock, a rate set in the contract itself. On top of that comes the LP's spread, which each LP sets for itself; `biloa-lp` starts at 20 bps. HyperCore charges 1 USDC to open each new escrow account, and the taker pays it (1.01 USDC in swaps to HyperCore, which includes a little to activate the escrow). Each lock or claim on Elysium also needs a little HYPE for gas.
+
+BiloaLock caps a single swap at 1,000 USDC. Each LP sets its own range within that; `biloa-lp` starts at 10 to 200 USDC.
+
+## On chain
+
+Elysium mainnet, chain ID 99901, both contracts verified:
+
+- BiloaLock holds the Elysium side of each swap: [`0xB0cE75b7485674dA15f331247CBb388529638Fa2`](https://elysium.kinetiq.xyz/address/0xB0cE75b7485674dA15f331247CBb388529638Fa2)
+- BiloaRegistry lists the LPs and their quote endpoints: [`0x34e1a121f8a9FbfBCb0516E580dd76aC6c46e1dA`](https://elysium.kinetiq.xyz/address/0x34e1a121f8a9FbfBCb0516E580dd76aC6c46e1dA)
+- Swaps settle in Circle's USDC on Elysium: [`0xb47c4C8F73F009CC0C0d3f92B388d13E293F0B65`](https://elysium.kinetiq.xyz/address/0xb47c4C8F73F009CC0C0d3f92B388d13E293F0B65)
+
+The SDK exports these as `MAINNET`. The deploy transactions and constructor values are in [deployments/elysium-mainnet.json](deployments/elysium-mainnet.json).
+
+## Status
+
+Version 0.1.0 runs on Elysium mainnet, and the end-to-end suite runs on the Elysium and Hyperliquid testnets. Swaps are in USDC. BiloaLock also accepts native HYPE under its own cap, while `biloa-lp` quotes USDC only.
+
+## Inside the repository
+
+```text
+src/            BiloaLock.sol, BiloaRegistry.sol
+test/           Foundry tests for both contracts, fuzz tests included
+sdk/
+  core/         ECDSA adaptor signatures in Rust, on ecdsa_fun
+  build-wasm.sh builds the core to WebAssembly for the SDK
+  js/           @biloa/sdk: HyperCore actions, BiloaLock, LP selection, the taker
+lp/             @biloa/lp: the LP agent, its HTTP API and the biloa-lp command
+e2e/            full swaps on Elysium and Hyperliquid testnets, refund cases included
+ops/            the operator's mainnet stages: deploy, funding, test swaps, checks
+scripts/        pack.mjs, which packs both npm packages for release
+deployments/    the Elysium mainnet deployment record
+```
+
+## Develop
+
+You need Foundry, Rust with the `wasm32-unknown-unknown` target, `wasm-bindgen-cli` 0.2.130 (the version in `sdk/core/Cargo.lock`) and Node.js 22 or later.
+
+```sh
+git submodule update --init          # lib/forge-std
+forge build && forge test
+
+(cd sdk/core && cargo test)
+sdk/build-wasm.sh
+
+# The SDK's BiloaLock tests run on a fork of Elysium mainnet.
+export BILOA_ANVIL="$(command -v anvil)"
+export ELYSIUM_RPC_URL="https://YOUR-ELYSIUM-RPC"
+(cd sdk/js && npm ci && npm run build && npm test)
+
+# The LP agent builds against the SDK, so it comes second.
+(cd lp && npm ci && npm run build && npm test)
+```
+
+Without `BILOA_ANVIL` and `ELYSIUM_RPC_URL`, the SDK's BiloaLock tests fail rather than skip. Four tests against the live networks run only with `BILOA_NETWORK_TESTS=1`. HyperCore actions are checked byte for byte against vectors from Hyperliquid's Python SDK.
+
+Release 0.1.0 passed 44 contract tests, 5 Rust tests, 52 SDK tests and 17 LP tests, and both packages ran end to end on mainnet before it was published, including two swaps at once through one LP.
+
+## Trust model
+
+What you rely on: the two contracts, which are verified and short (BiloaLock is under 250 lines), HyperCore's own multisig accounts, and the code in this repository. What you do not rely on: the LP's honesty, a bridge, or an operator who can pause, upgrade or move funds. Funds leave BiloaLock only through a claim, a refund, or `sendFees`, which sends the protocol fee to the address fixed at deploy.
+
+The SDK reads LP endpoints from the registry and accepts only public HTTPS addresses, refusing private and loopback ones. The LP agent runs as an unprivileged system user, and its keys reach it as systemd credentials.
+
+The contracts have not had a third-party audit yet. To report a vulnerability, use Report a vulnerability in this repository's Security tab instead of a public issue; [SECURITY.md](SECURITY.md) has the details.
+
+## License
+
+MIT, see [LICENSE](LICENSE).
