@@ -8,6 +8,7 @@ import {
   type Network,
   type SendAsset,
   convertToMultiSig,
+  inOrder,
   info,
   multiSig,
   multiSigSigners,
@@ -97,8 +98,10 @@ export async function heldUsdc(network: Network, user: Address): Promise<bigint>
 export async function activateEscrow(o: { network: Network; funder: LocalAccount; escrow: Address; clock: Clock; log: Log }) {
   if ((await heldUsdc(o.network, o.escrow)) > 0n) return;
   const amount = formatUnits(units(NEW_ACCOUNT_FEE) + units(ACTIVATION_DUST), 8);
-  const send = usdSend(o.network, o.escrow, amount, o.clock.now());
-  await submit(o.network, send, send.time, await signUsdSend(o.funder, send));
+  await inOrder(o.funder.address, async () => {
+    const send = usdSend(o.network, o.escrow, amount, o.clock.now());
+    await submit(o.network, send, send.time, await signUsdSend(o.funder, send));
+  });
   await waitFor("escrow activation", async () => (await heldUsdc(o.network, o.escrow)) > 0n);
   o.log(`escrow ${o.escrow} activated with ${amount} USDC`);
 }
@@ -154,9 +157,12 @@ export async function openEscrow(o: {
     if (have >= units(o.amount)) break;
     // The first send creates the account and HyperCore keeps its fee out of the amount.
     const fee = have === 0n && attempt === 0 ? units(NEW_ACCOUNT_FEE) : 0n;
-    const send = usdSend(o.network, escrow.address, formatUnits(units(o.amount) - have + fee, 8), o.clock.now());
-    await submit(o.network, send, send.time, await signUsdSend(o.funder, send));
-    o.log(`escrow ${escrow.address} funded with ${send.amount} USDC`);
+    const amount = formatUnits(units(o.amount) - have + fee, 8);
+    await inOrder(o.funder.address, async () => {
+      const send = usdSend(o.network, escrow.address, amount, o.clock.now());
+      await submit(o.network, send, send.time, await signUsdSend(o.funder, send));
+    });
+    o.log(`escrow ${escrow.address} funded with ${amount} USDC`);
     await waitFor("escrow balance", async () => (await held()) > have);
   }
   await toStandardPerp(o.network, o.escrowKey, o.clock);
@@ -182,10 +188,13 @@ export async function drainUnconverted(o: { network: Network; escrowKey: Hex; to
   await toStandardPerp(o.network, o.escrowKey, o.clock);
   const left = await withdrawable(o.network, escrow.address);
   if (units(left) > 0n) {
-    const send = usdSend(o.network, o.to, formatUnits(units(left), 8), o.clock.now());
-    await submit(o.network, send, send.time, await signUsdSend(escrow, send));
+    const amount = formatUnits(units(left), 8);
+    await inOrder(escrow.address, async () => {
+      const send = usdSend(o.network, o.to, amount, o.clock.now());
+      await submit(o.network, send, send.time, await signUsdSend(escrow, send));
+    });
     await waitFor("escrow drain", async () => units(await withdrawable(o.network, escrow.address)) === 0n);
-    o.log(`unconverted escrow ${escrow.address} sent ${send.amount} USDC back`);
+    o.log(`unconverted escrow ${escrow.address} sent ${amount} USDC back`);
   }
   return true;
 }

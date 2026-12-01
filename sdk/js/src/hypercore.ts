@@ -571,6 +571,24 @@ export async function submit(
   return res.response;
 }
 
+const queues = new Map<string, Promise<unknown>>();
+
+/**
+ * Runs `fn` once this process's earlier HyperCore actions for `account` were answered. HyperCore
+ * refuses a USDC send older than one the account already carried out ("Nonce already used.",
+ * mainnet, 1 Dec 2026), so an account's sends must arrive in nonce order: `fn` takes its nonce
+ * inside, and two swaps of one account no longer race each other.
+ */
+export function inOrder<T>(account: Address, fn: () => Promise<T>): Promise<T> {
+  const key = account.toLowerCase();
+  const run = (queues.get(key) ?? Promise.resolve()).then(fn, fn);
+  const tail = run.catch(() => undefined);
+  queues.set(key, tail);
+  // Dropped once nothing waits behind it, so short-lived accounts (escrows) leave nothing behind.
+  void tail.then(() => queues.get(key) === tail && queues.delete(key));
+  return run;
+}
+
 export function info(network: Network, body: Record<string, unknown>) {
   return post(network, "/info", body);
 }
