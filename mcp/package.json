@@ -1,0 +1,51 @@
+{
+  "name": "@biloa/mcp",
+  "version": "0.1.1",
+  "description": "Biloa MCP server: an agent quotes and swaps USDC between Elysium and HyperCore, and runs its LP",
+  "keywords": [
+    "biloa",
+    "mcp",
+    "atomic-swap",
+    "hyperliquid",
+    "hypercore",
+    "elysium",
+    "ai-agents"
+  ],
+  "homepage": "https://biloaagents.xyz",
+  "bugs": {
+    "url": "https://github.com/biloaagents/biloa/issues"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/biloaagents/biloa.git",
+    "directory": "mcp"
+  },
+  "license": "MIT",
+  "author": "Biloa Agents",
+  "type": "module",
+  "bin": {
+    "biloa-mcp": "dist/src/main.js"
+  },
+  "files": [
+    "dist/src"
+  ],
+  "engines": {
+    "node": ">=22"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "test": "node --test --test-reporter=tap dist/test/*.test.js"
+  },
+  "dependencies": {
+    "@biloa/lp": "file:../lp",
+    "@biloa/sdk": "file:../sdk/js",
+    "viem": "2.58.8"
+  },
+  "devDependencies": {
+    "@types/node": "26.6.11",
+    "typescript": "7.0.2"
+  }
+}
