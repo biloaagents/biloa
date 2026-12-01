@@ -41,13 +41,16 @@ import { key } from "@biloa/lp/dist/src/config.js";
 type Dir = "toElysium" | "toCore";
 const DIRS: Dir[] = ["toElysium", "toCore"];
 const SWAP = "10";
-// With a name (parallel.js biloa-lp2) the swaps go to the LP that biloa-lp setup installed under it.
-const LP_NAME = process.argv[2];
-if (LP_NAME !== undefined && !/^[a-z][a-z0-9-]{1,30}$/.test(LP_NAME)) throw new Error("usage: parallel.js [lp-name]");
-const TAG = LP_NAME ? `-${LP_NAME}` : "";
+// With a name (parallel.js biloa-lp2) the swaps go to the LP that biloa-lp setup installed under it;
+// with a path (parallel.js /root/.biloa/lp), to the LP that biloa-lp start runs from that directory.
+const LP_ARG = process.argv[2];
+const LP_HOME = LP_ARG?.startsWith("/") ? LP_ARG.replace(/\/+$/, "") : undefined;
+const LP_NAME = LP_HOME ? undefined : LP_ARG;
+if (LP_NAME !== undefined && !/^[a-z][a-z0-9-]{1,30}$/.test(LP_NAME)) throw new Error("usage: parallel.js [lp-name | /absolute/lp-directory]");
+const TAG = LP_HOME ? `-home${LP_HOME.replace(/[^a-z0-9]+/gi, "-")}` : LP_NAME ? `-${LP_NAME}` : "";
 const JOURNAL = `${DIR}/parallel${TAG}-journal.json`;
 const STATE = `${DIR}/parallel${TAG}-state.json`;
-const LP_STATE = `/var/lib/private/${LP_NAME ?? "biloa-lp"}/lp-state.json`;
+const LP_STATE = LP_HOME ? `${LP_HOME}/lp-state.json` : `/var/lib/private/${LP_NAME ?? "biloa-lp"}/lp-state.json`;
 const FINAL = ["done", "refunded", "abandoned", "lost", "unconfirmed"];
 const u8 = (v: string) => parseUnits(v, 8);
 /** What each swap takes from T on HyperCore (the escrow with its account fee, or the activation) and gives it there. */
@@ -84,7 +87,8 @@ async function main() {
   const T = elysium(keyOf("taker"));
   const t = T.wallet!.account.address;
   // P tops T up; the swaps go to P or to the named LP.
-  const p = LP_NAME ? privateKeyToAccount(key(`/etc/${LP_NAME}/lp.key`)).address : P.address;
+  const lpKey = LP_HOME ? `${LP_HOME}/lp.key` : LP_NAME ? `/etc/${LP_NAME}/lp.key` : undefined;
+  const p = lpKey ? privateKeyToAccount(key(lpKey)).address : P.address;
   const ely = T.publicClient;
   const same = (a?: string | null, b?: string | null) => !!a && !!b && a.toLowerCase() === b.toLowerCase();
   const clock = await Clock.of(NET);

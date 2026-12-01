@@ -6,13 +6,17 @@
 //   biloa-lp unlist [--name N]   leaves BiloaRegistry
 //   biloa-lp withdraw <address> [--name N]   after unlist: sends all the LP's funds to <address>
 //                                (HyperCore and Elysium, no bridge) and turns the LP off
+//   biloa-lp start [--dir D]     runs an LP from a directory of this user, reached through the
+//                                Biloa relay: no root, domain or tunnel; prepares it on the first run
 //   biloa-lp start <config.json> runs the agent in the foreground (what the service runs)
+// fund, status, unlist and withdraw take --dir D for an LP run by start.
 // Setup is safe to run again: it keeps what is in place, checks the public URL before any money
 // moves, asks before moving funds and before listing, and restarts the LP if it stops on the way.
 import { execFileSync, spawnSync } from "node:child_process";
 import { closeSync, existsSync, fsyncSync, linkSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync, writeSync } from "node:fs";
 import { createServer } from "node:net";
-import { dirname, join } from "node:path";
+import { homedir } from "node:os";
+import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   Clock,
@@ -40,8 +44,10 @@ import { type Hex, createPublicClient, createWalletClient, defineChain, erc20Abi
 import { generatePrivateKey, privateKeyToAccount } from "viem/accounts";
 import { elysiumChain, key, secret } from "./config.js";
 import { ensureStandard, fund } from "./fund.js";
-import { CHAIN_ID, EVM_USDC, HYPEREVM_CHAIN_ID, HYPEREVM_RPC, LOCK, NETWORK, REGISTRY, USDC } from "./mainnet.js";
-import { type FileConfig, lpFailed, runLp } from "./run.js";
+import { CHAIN_ID, EVM_USDC, HYPEREVM_CHAIN_ID, HYPEREVM_RPC, LOCK, NETWORK, REGISTRY, RELAY, USDC } from "./mainnet.js";
+import { holdDir, holderOf } from "./lock.js";
+import { relayEndpoint } from "./relay.js";
+import { type FileConfig, type LpHandle, STOP_WAIT_MS, fromFile, lpFailed, mustAct, runLp, startLp as startAgent } from "./run.js";
 import { clean } from "./server.js";
 
 const MARKER = "# Written by biloa-lp setup.";
@@ -75,9 +81,27 @@ function paths(name: string) {
     cred: `/run/credentials/${name}.service`,
     stateFile: `/var/lib/${name}/lp-state.json`,
     statePath: `/var/lib/private/${name}/lp-state.json`,
+    home: false,
   };
 }
 type Paths = ReturnType<typeof paths>;
+
+/** An LP run by `start` from a directory of this user: no services, its state next to its keys. */
+function homePaths(dir: string): Paths {
+  const d = resolve(dir);
+  // A service LP's directory holds its public URL and tunnel token; its agent runs under systemd.
+  let cfg: FileConfig | null = null;
+  try {
+    cfg = existsSync(`${d}/lp.json`) ? (JSON.parse(readFileSync(`${d}/lp.json`, "utf8")) as FileConfig) : null;
+  } catch {
+    stop(`${d}/lp.json is not valid JSON`);
+  }
+  if (existsSync(`${d}/endpoint`) || existsSync(`${d}/tunnel.token`) || cfg?.behindTunnel || cfg?.port !== undefined) stop(`${d} belongs to an LP that runs as a service: use --name instead of --dir`);
+  return { name: d, service: "", tunnel: "", dir: d, unit: "", tunnelUnit: "", cred: d, stateFile: `${d}/lp-state.json`, statePath: `${d}/lp-state.json`, home: true };
+}
+
+const holder = (p: Paths) => holderOf(p.dir);
+const hold = (p: Paths) => holdDir(p.dir);
 
 // --- the LP service: paused only between swaps, and started again however this run ends ---
 
@@ -105,11 +129,7 @@ async function resume(wait: boolean) {
 /** Swaps the LP must still act on in time; claimed toCore and stuck ones may wait while it is stopped. */
 function busySwaps(p: Paths): string[] {
   if (!existsSync(p.statePath)) return [];
-  const swaps = JSON.parse(readFileSync(p.statePath, "utf8")) as { id: string; dir: string; stage: string }[];
-  return swaps
-    .filter((s) => !["quoted", "done", "refunded", "failed"].includes(s.stage))
-    .filter((s) => !((s.dir === "toCore" && s.stage === "claimed") || s.stage === "stuck"))
-    .map((s) => s.id);
+  return mustAct(JSON.parse(readFileSync(p.statePath, "utf8")) as { id: string; dir: string; stage: string }[]).map((s) => s.id);
 }
 
 const active = (unit: string) => spawnSync("systemctl", ["is-active", "--quiet", unit]).status === 0;
@@ -119,6 +139,12 @@ const active = (unit: string) => spawnSync("systemctl", ["is-active", "--quiet",
  * meanwhile). Returns false, with the LP started again, when swaps are open.
  */
 function tryPause(p: Paths): boolean {
+  // A home LP cannot be paused from here: false while it runs, else held by this command.
+  if (p.home) {
+    if (holder(p)) return false;
+    hold(p);
+    return true;
+  }
   if (!active(p.service)) return true;
   execFileSync("systemctl", ["stop", p.service]);
   paused = p;
@@ -132,6 +158,12 @@ function tryPause(p: Paths): boolean {
 }
 
 function pause(p: Paths) {
+  if (p.home) {
+    if (!tryPause(p)) stop(`the LP runs from ${p.dir}; stop it first (Ctrl-C where it runs)`);
+    // Stopped with swaps open, the LP needs its funds where they are to finish them.
+    if (busySwaps(p).length) stop(`the LP has open swaps (${busySwaps(p).join(", ")}): start it again to finish them, then run this`);
+    return;
+  }
   if (!tryPause(p)) stop(`the LP has open swaps (${busySwaps(p).join(", ")}); run this again once they are done`);
 }
 
@@ -249,10 +281,13 @@ function readConfig(p: Paths): FileConfig | null {
   return existsSync(`${p.dir}/lp.json`) ? (JSON.parse(readFileSync(`${p.dir}/lp.json`, "utf8")) as FileConfig) : null;
 }
 
-/** Writes lp.json; `listed` adds the endpoint and registry, so the agent lists itself when it starts. */
+/**
+ * Writes lp.json; `listed` adds the registry (and the endpoint of an LP without a relay), so the
+ * agent lists itself when it starts.
+ */
 function writeConfig(p: Paths, cfg: FileConfig, listed: boolean) {
   const { endpoint, registry: _r, ...rest } = cfg;
-  const out = listed ? { ...rest, endpoint: endpoint ?? stop("no endpoint to list"), registry: REGISTRY } : rest;
+  const out = listed ? { ...rest, ...(cfg.relay ? {} : { endpoint: endpoint ?? stop("no endpoint to list") }), registry: REGISTRY } : rest;
   writeSecretFile(`${p.dir}/lp.json`, `${JSON.stringify(out, null, 1)}\n`);
 }
 
@@ -311,6 +346,40 @@ async function reachable(p: Paths, endpoint: string): Promise<string> {
   if (why.includes("HTTP 403")) why += "; turn off Cloudflare's Browser Integrity Check for this hostname (LP callers are agents, not browsers)";
   return why;
 }
+
+/** Keeps the Elysium RPC URL, checked first, as a secret (provider URLs carry an API key). */
+async function keepRpc(p: Paths, rpcFrom?: string) {
+  const rpcFile = `${p.dir}/rpc_url`;
+  while (!existsSync(rpcFile)) {
+    // --rpc-file reads it from a file this machine already keeps (0600), so it is never pasted.
+    const url = rpcFrom ? secret(rpcFrom) : await ask("Elysium mainnet RPC URL, e.g. from Alchemy (hidden)", { hidden: true });
+    if (rpcFrom) rpcFrom = undefined;
+    if (!/^https:\/\/\S+$/.test(url)) {
+      say("  the RPC URL must start with https://; try again");
+      continue;
+    }
+    const chain = await createPublicClient({ transport: http(url) })
+      .getChainId()
+      .catch((e) => clean(e));
+    if (chain === CHAIN_ID) writeSecretFile(rpcFile, `${url}\n`);
+    else say(`  that URL does not answer as Elysium mainnet (chain ${CHAIN_ID}): ${typeof chain === "number" ? `chain ${chain}` : chain}; try again`);
+  }
+}
+
+/** The LP's clients, once its RPC serves Elysium mainnet and the contracts there are this package's. */
+async function chainChecked(p: Paths, rpcFrom?: string): Promise<Clients> {
+  await keepRpc(p, rpcFrom);
+  const c = clients(p);
+  if ((await c.publicClient.getChainId()) !== CHAIN_ID) stop(`${p.dir}/rpc_url no longer serves Elysium mainnet; delete it and run this again`);
+  const bound = await c.publicClient.readContract({ address: REGISTRY, abi: REGISTRY_ABI, functionName: "lock" });
+  const lockUsdc = await c.publicClient.readContract({ address: LOCK, abi: LOCK_ABI, functionName: "usdc" });
+  if (bound.toLowerCase() !== LOCK.toLowerCase() || lockUsdc.toLowerCase() !== USDC.toLowerCase()) stop("the Biloa contracts on chain differ from this package's; update it");
+  say(`CHAIN_OK Elysium mainnet, BiloaLock ${LOCK}, BiloaRegistry ${REGISTRY}`);
+  return c;
+}
+
+/** The largest swap BiloaLock takes, in USDC. */
+const swapCap = async (c: Clients) => Number(formatUnits(await c.publicClient.readContract({ address: LOCK, abi: LOCK_ABI, functionName: "maxUsdc" }), 6));
 
 async function balances(c: Clients) {
   const a = c.account.address;
@@ -373,29 +442,9 @@ async function setup(p: Paths, rpcFrom?: string) {
   const address = privateKeyToAccount(key(keyFile)).address;
   say(`WALLET ${address} (key in ${keyFile}; back it up, it holds the LP's funds)`);
 
-  // --- Elysium RPC: checked before it is kept, as a secret (provider URLs carry an API key) ---
   const rpcFile = `${p.dir}/rpc_url`;
-  while (!existsSync(rpcFile)) {
-    // --rpc-file reads it from a file this machine already keeps (0600), so it is never pasted.
-    const url = rpcFrom ? secret(rpcFrom) : await ask("Elysium mainnet RPC URL, e.g. from Alchemy (hidden)", { hidden: true });
-    if (rpcFrom) rpcFrom = undefined;
-    if (!/^https:\/\/\S+$/.test(url)) {
-      say("  the RPC URL must start with https://; try again");
-      continue;
-    }
-    const chain = await createPublicClient({ transport: http(url) })
-      .getChainId()
-      .catch((e) => clean(e));
-    if (chain === CHAIN_ID) writeSecretFile(rpcFile, `${url}\n`);
-    else say(`  that URL does not answer as Elysium mainnet (chain ${CHAIN_ID}): ${typeof chain === "number" ? `chain ${chain}` : chain}; try again`);
-  }
-  const c = clients(p);
-  if ((await c.publicClient.getChainId()) !== CHAIN_ID) stop(`${rpcFile} no longer serves Elysium mainnet; delete it and run setup again`);
-  const bound = await c.publicClient.readContract({ address: REGISTRY, abi: REGISTRY_ABI, functionName: "lock" });
-  const lockUsdc = await c.publicClient.readContract({ address: LOCK, abi: LOCK_ABI, functionName: "usdc" });
-  if (bound.toLowerCase() !== LOCK.toLowerCase() || lockUsdc.toLowerCase() !== USDC.toLowerCase()) stop("the Biloa contracts on chain differ from this package's; update it");
-  const cap = Number(formatUnits(await c.publicClient.readContract({ address: LOCK, abi: LOCK_ABI, functionName: "maxUsdc" }), 6));
-  say(`CHAIN_OK Elysium mainnet, BiloaLock ${LOCK}, BiloaRegistry ${REGISTRY}`);
+  const c = await chainChecked(p, rpcFrom);
+  const cap = await swapCap(c);
 
   // --- settings, asked once and kept in lp.json ---
   let cfg = readConfig(p);
@@ -583,14 +632,142 @@ WantedBy=multi-user.target
   say("BILOA_LP_SETUP_OK");
 }
 
+// --- start: an LP run from a directory of this user, reached through the relay ---
+
+const DEFAULT_HOME = join(homedir(), ".biloa", "lp");
+
+interface HomeFlags {
+  /** The relay; the last run's, else Biloa's, when left out. */
+  relay?: string;
+  rpcFrom?: string;
+  /** Move funds between the sides again, as on the first run. */
+  fund: boolean;
+  spread?: string;
+  min?: string;
+  max?: string;
+  open?: string;
+  share?: string;
+}
+
+/** A setting from its flag, else the last run's, else its default; refused when out of range. */
+function setting(name: string, flag: string | undefined, kept: string | number | undefined, fallback: string, ok: (v: number) => boolean): string {
+  const v = flag ?? (kept === undefined ? fallback : String(kept));
+  if (!/^\d+(\.\d{1,6})?$/.test(v) || !ok(Number(v))) stop(`${name} ${v} is not accepted here; pass --${name} with another value`);
+  return v;
+}
+
+/**
+ * Runs an LP in the foreground: a wallet made here, funds split between HyperCore and Elysium on
+ * the first run (each move after a yes), a listing at the relay after a yes, then live until Ctrl-C.
+ */
+async function startHome(p: Paths, f: HomeFlags) {
+  if (Number(process.versions.node.split(".")[0]) < 22) stop("Node 22 or newer is needed");
+  if (f.relay) relayEndpoint(f.relay, "0x");
+  mkdirSync(p.dir, { recursive: true, mode: 0o700 });
+  if (statSync(p.dir).mode & 0o077) stop(`${p.dir} must be 0700: chmod 700 ${p.dir}`);
+  hold(p);
+  const kept = readConfig(p);
+  const relay = f.relay ?? kept?.relay ?? RELAY;
+  const prepared = `${p.dir}/prepared`;
+  const preparing = !existsSync(prepared) || f.fund || inTransit(p);
+  // Funds move only while no swap needs them where they are.
+  if (preparing && busySwaps(p).length) stop(`the LP has open swaps (${busySwaps(p).join(", ")}); funds move only once they are settled`);
+
+  // --- the LP's wallet: one key for HyperCore and Elysium, made here once and never printed ---
+  const keyFile = `${p.dir}/lp.key`;
+  if (!existsSync(keyFile)) createKey(keyFile, generatePrivateKey());
+  const address = privateKeyToAccount(key(keyFile)).address;
+  say(`WALLET ${address} (key in ${keyFile}; back it up, it holds the LP's funds)`);
+  if (preparing && !process.stdin.isTTY) stop("this run moves funds after a yes: run it from a terminal");
+  const c = await chainChecked(p, f.rpcFrom);
+  const cap = await swapCap(c);
+
+  const spreadBps = Number(setting("spread", f.spread, kept?.spreadBps, "20", (v) => Number.isInteger(v) && v >= 1 && v <= 500));
+  const minUsdc = setting("min", f.min, kept?.minUsdc, "10", (v) => v >= 10 && v <= cap);
+  const maxUsdc = setting("max", f.max, kept?.maxUsdc, String(Math.min(200, cap)), (v) => v >= Number(minUsdc) && v <= cap);
+  const maxOpen = Number(setting("open", f.open, kept?.maxOpen, "4", (v) => Number.isInteger(v) && v >= 1 && v <= 4));
+  const share = Number(setting("share", f.share, undefined, "50", (v) => v >= 10 && v <= 90));
+  say(`SETTINGS spread ${spreadBps} bps, ${minUsdc} to ${maxUsdc} USDC a swap, up to ${maxOpen} at once`);
+
+  // --- funds: the first run waits for USDC on HyperCore, then puts the chosen share on Elysium ---
+  if (preparing) {
+    const onEly = await c.publicClient.readContract({ address: USDC, abi: erc20Abi, functionName: "balanceOf", args: [address] });
+    if (!inTransit(p) && (await heldUsdc(NETWORK, address)) === 0n && onEly === 0n) {
+      say(`WAITING send USDC to ${address} on Hyperliquid (HyperCore), at least ${2 * Number(minUsdc) + 15} USDC; this waits for it (Ctrl-C stops)`);
+      say(`  About 11 USDC buys HYPE for Elysium gas; ${share}% of the rest goes to Elysium (--share), the rest stays on HyperCore.`);
+      const arrived = async () => (await heldUsdc(NETWORK, address)) > 0n || (await c.publicClient.readContract({ address: USDC, abi: erc20Abi, functionName: "balanceOf", args: [address] })) > 0n;
+      for (let i = 1; !(await arrived()); i++) {
+        if (i % 30 === 0) say("  still waiting for USDC on HyperCore");
+        await sleep(10_000);
+      }
+      say(`RECEIVED ${formatUnits(await heldUsdc(NETWORK, address), 8)} USDC on HyperCore`);
+    }
+    if (!(await ensureStandard(c.account, await Clock.of(NETWORK), say, () => confirm("set standard mode")))) stop("the agent cannot start outside standard mode; run start again when ready");
+    const funded = await fund({
+      account: c.account,
+      elysium: c.publicClient,
+      clock: await Clock.of(NETWORK),
+      dir: p.dir,
+      elysiumShare: share,
+      minUsdc,
+      say,
+      confirm: () => confirm("move these funds"),
+    });
+    if (funded === "declined") stop("no funds moved; run biloa-lp start again when ready");
+    writeSecretFile(prepared, `${new Date().toISOString()}\n`);
+  }
+
+  // --- the listing: the relay gives the LP its URL, BiloaRegistry lets takers find it ---
+  const endpoint = relayEndpoint(relay, address);
+  const listed = await listedAt(c);
+  if (listed && listed !== endpoint) stop(`${address} is listed at ${new URL(listed).host}; run biloa-lp unlist --dir ${p.dir} first, or give this LP a wallet of its own`);
+  let list = listed === endpoint;
+  if (!list && process.stdin.isTTY) {
+    say(`LISTING BiloaRegistry will list ${address} at ${new URL(endpoint).host}; the LP pays the gas, and takers start finding it`);
+    list = await confirm("list this LP and go live");
+  }
+  if (!list) say("UNLISTED the LP runs and settles its swaps, but takers do not find it; run start from a terminal to list it");
+  writeConfig(
+    p,
+    { network: NETWORK, chainId: CHAIN_ID, rpcFile: `${p.dir}/rpc_url`, coreKeyFile: keyFile, elysiumKeyFile: keyFile, lock: LOCK, usdc: USDC, spreadBps, minUsdc, maxUsdc, maxOpen, usdcOnly: true, stateFile: p.stateFile, relay },
+    list,
+  );
+  // Stopping is safe while no swap needs the LP; with some open, a first Ctrl-C only warns.
+  let lp: LpHandle | undefined;
+  let warned = 0;
+  let stopping = false;
+  const end = (sig: string) => {
+    if (stopping) process.exit(1);
+    const open = lp ? lp.openSwaps() : busySwaps(p).length;
+    if (open && sig === "SIGINT" && Date.now() - warned > 10_000) {
+      warned = Date.now();
+      say(`OPEN ${open} swap(s) still need this LP: if it stays off past their deadlines, it can lose their funds. Ctrl-C again within 10 s stops it anyway`);
+      return;
+    }
+    stopping = true;
+    if (open) say(`STOPPED with ${open} open swap(s): start it again soon, it picks them up where they are`);
+    say("STOPPING running steps finish first (up to 60 s; Ctrl-C again exits at once)");
+    void Promise.race([lp?.stop(), sleep(STOP_WAIT_MS)]).finally(() => {
+      say(`BILOA_LP_STOP ${sig}`);
+      process.exit(open ? 1 : 0);
+    });
+  };
+  for (const sig of ["SIGINT", "SIGTERM", "SIGHUP"] as const) process.on(sig, () => end(sig));
+  lp = await startAgent({ ...fromFile(readConfig(p) ?? stop(`${p.dir}/lp.json is missing`)), stillListing: () => !!readConfig(p)?.registry });
+  say(`LIVE ${address} through ${new URL(relay).host}, ${!list ? "not listed" : lp.listed() ? "listed in BiloaRegistry" : "to be listed once the relay answers"}`);
+  if (lp.listed()) await quotesThrough(endpoint, c, minUsdc).catch((e) => say(`QUOTE_FAILED ${e instanceof Stop ? e.message : clean(e)}`));
+  await balances(c).catch((e) => say(`BALANCES_FAILED ${clean(e)}`));
+  say("RUNNING keep this open: the LP must stay online to settle its swaps. Ctrl-C stops it (with swaps open, it warns first)");
+}
+
 // --- the other commands ---
 
 async function fundAgain(p: Paths) {
-  if (process.getuid?.() !== 0) stop("run fund as root: it pauses the LP service");
+  if (!p.home && process.getuid?.() !== 0) stop("run fund as root: it pauses the LP service");
   const cfg = readConfig(p) ?? stop(`no LP at ${p.dir}; run biloa-lp setup first`);
   const c = clients(p);
   // An LP an earlier run left stopped for a deposit in transit is started again at the end.
-  if (inTransit(p) && !active(p.service)) paused = p;
+  if (!p.home && inTransit(p) && !active(p.service)) paused = p;
   pause(p);
   const share = Number(await askNumber("Share of the USDC to keep on Elysium, in percent", "50", (v) => v >= 10 && v <= 90));
   const funded = await fund({
@@ -609,36 +786,58 @@ async function fundAgain(p: Paths) {
 async function status(p: Paths) {
   const cfg = readConfig(p) ?? stop(`no LP at ${p.dir}`);
   const c = clients(p);
-  say(`LP ${c.account.address}: service ${active(p.service) ? "running" : "stopped"}, tunnel ${active(p.tunnel) ? "running" : "stopped"}; swaps it must still act on: ${busySwaps(p).length}`);
+  const running = p.home ? (holder(p) ? `running (pid ${holder(p)})` : "stopped") : `service ${active(p.service) ? "running" : "stopped"}, tunnel ${active(p.tunnel) ? "running" : "stopped"}`;
+  say(`LP ${c.account.address}: ${running}; swaps it must still act on: ${busySwaps(p).length}`);
   const listed = await listedAt(c);
   say(listed ? `LISTED at ${new URL(listed).host}` : "NOT LISTED in BiloaRegistry");
   if (listed) await quotesThrough(listed, c, cfg.minUsdc).catch((e) => say(`QUOTE_FAILED ${clean(e)}`));
   await balances(c);
 }
 
+/**
+ * A running service reads its config only when it starts: one still retrying its listing (logged
+ * "not listed yet" and not listed since) is restarted on the unlisted config, its running steps
+ * finishing first.
+ */
+async function stopListingRetries(p: Paths) {
+  if (p.home || !active(p.service)) return;
+  const id = run("systemctl", ["show", "-p", "InvocationID", "--value", p.service]).trim();
+  if (!id) return;
+  const log = run("journalctl", [`_SYSTEMD_INVOCATION_ID=${id}`, "--no-pager", "-o", "cat"]);
+  const waiting = log.lastIndexOf("not listed yet");
+  const done = Math.max(log.lastIndexOf(" in the registry (tx "), log.lastIndexOf("not trying again"), log.lastIndexOf("no longer lists this LP"));
+  if (waiting < 0 || done > waiting) return;
+  say(`RESTART ${p.service} was still trying to list itself: restarted on the unlisted config`);
+  await startLp(p);
+}
+
 async function unlist(p: Paths) {
-  if (process.getuid?.() !== 0) stop("run unlist as root");
+  if (!p.home && process.getuid?.() !== 0) stop("run unlist as root");
+  // A running home LP's own transactions would race this one, and its start could list it again.
+  if (p.home && !tryPause(p)) stop(`the LP runs from ${p.dir}; stop it first (Ctrl-C where it runs), then unlist`);
   const cfg = readConfig(p) ?? stop(`no LP at ${p.dir}`);
   const c = clients(p);
   const listed = await listedAt(c);
   if (!listed) {
     writeConfig(p, cfg, false);
+    await stopListingRetries(p);
     return say("NOT LISTED nothing to do");
   }
   if (!(await confirm(`remove ${c.account.address} from BiloaRegistry`))) stop("still listed");
   // Out of the config first, so a restart never lists it again. The LP pauses for the transaction
   // when no swap needs it; with swaps open it keeps running (its own transactions may race this one).
   writeConfig(p, cfg, false);
-  if (!tryPause(p)) say("swaps are open: unlisting while the LP runs");
+  if (!p.home && !tryPause(p)) say("swaps are open: unlisting while the LP runs");
   const hash = await c.wallet.writeContract({ address: REGISTRY, abi: REGISTRY_ABI, functionName: "unregister" });
   if ((await c.publicClient.waitForTransactionReceipt({ hash })).status !== "success") stop(`unregister reverted (tx ${hash})`);
   say(`UNLISTED_OK tx ${hash}; takers no longer find this LP`);
+  if (!paused) await stopListingRetries(p);
 }
 
 async function withdraw(p: Paths, toArg: string | undefined) {
-  if (process.getuid?.() !== 0) stop("run withdraw as root");
+  if (!p.home && process.getuid?.() !== 0) stop("run withdraw as root");
   // Strict: a mixed-case address must carry a valid checksum, so a typo is caught here.
-  if (!toArg || !isAddress(toArg)) stop("usage: biloa-lp withdraw <address> [--name NAME] (a mixed-case address needs a valid checksum)");
+  if (!toArg || !isAddress(toArg)) stop("usage: biloa-lp withdraw <address> [--dir DIR | --name NAME] (a mixed-case address needs a valid checksum)");
   const to = getAddress(toArg as string);
   const cfg = readConfig(p) ?? stop(`no LP at ${p.dir}`);
   const c = clients(p);
@@ -670,11 +869,13 @@ async function withdraw(p: Paths, toArg: string | undefined) {
   if (elyUsdc > 0n) say(`PLAN send ${formatUnits(elyUsdc, 6)} USDC on Elysium`);
   say("PLAN send what funding left on HyperEVM (USDC, and HYPE less its gas)");
   say(`PLAN send the Elysium HYPE (now ${formatEther(await c.publicClient.getBalance({ address: a }))}) less this transfer's gas`);
-  say(`PLAN turn off ${p.service} and ${p.tunnel}; the key and settings stay in ${p.dir}`);
+  say(p.home ? `PLAN the key and settings stay in ${p.dir}` : `PLAN turn off ${p.service} and ${p.tunnel}; the key and settings stay in ${p.dir}`);
   if (!(await confirm(`send everything to ${to}`))) stop("nothing sent");
   // The LP stays off from here on.
   paused = null;
-  run("systemctl", ["disable", "--now", p.service, p.tunnel]);
+  if (!p.home) run("systemctl", ["disable", "--now", p.service, p.tunnel]);
+  // A home LP's next start prepares it again, as a new one.
+  else rmSync(`${p.dir}/prepared`, { force: true });
 
   const clock = await Clock.of(NETWORK);
   const until = async (what: string, check: () => Promise<boolean>) => {
@@ -758,12 +959,18 @@ async function withdraw(p: Paths, toArg: string | undefined) {
   else say("BILOA_LP_WITHDRAW_OK the LP is off; what is left above is gas dust");
 }
 
-const USAGE = `biloa-lp setup  [--name NAME] [--rpc-file FILE]   wallet, settings, public URL, funding, services, listing
-biloa-lp fund   [--name NAME]   moves HyperCore USDC to Elysium again
-biloa-lp status [--name NAME]   service, listing, public URL and balances
-biloa-lp unlist [--name NAME]   leaves BiloaRegistry
-biloa-lp withdraw <address> [--name NAME]   after unlist: sends all the LP's funds to <address>
-biloa-lp start <config.json>   runs the agent in the foreground (what the service runs)`;
+const USAGE = `biloa-lp start [--dir DIR] [--rpc-file FILE] [--spread BPS] [--min USDC] [--max USDC] [--open N] [--share PCT] [--fund] [--relay URL]
+    runs an LP in the foreground from DIR (default ~/.biloa/lp), reached through the Biloa relay.
+    The first run makes its wallet, waits for USDC on HyperCore, splits it between HyperCore and
+    Elysium (--share, default 50%) and lists the LP, each after a yes. --fund splits it again.
+biloa-lp status   [--dir DIR | --name NAME]   listing, quotes and balances
+biloa-lp fund     [--dir DIR | --name NAME]   moves HyperCore USDC to Elysium again (the LP stopped)
+biloa-lp unlist   [--dir DIR | --name NAME]   leaves BiloaRegistry
+biloa-lp withdraw <address> [--dir DIR | --name NAME]   after unlist: sends all the LP's funds to <address>
+biloa-lp setup    [--name NAME] [--rpc-file FILE]   as root: an LP as system services behind your own
+    Cloudflare Tunnel and domain (wallet, settings, public URL, funding, services, listing)
+biloa-lp start <config.json>   runs the agent from a config file (what the service runs)
+Without --dir or --name, commands use ~/.biloa/lp, or the service LP biloa-lp when it exists and this runs as root.`;
 
 async function main() {
   const [cmd, ...rest] = process.argv.slice(2);
@@ -771,9 +978,55 @@ async function main() {
   if (cmd === "--version" || cmd === "-v") {
     return console.log((JSON.parse(readFileSync(join(HERE, "../../package.json"), "utf8")) as { version: string }).version);
   }
-  if (cmd === "start") return runLp(rest[0] ?? stop("usage: biloa-lp start <config.json>"));
-  const i = rest.indexOf("--name");
-  const p = paths(i >= 0 ? (rest[i + 1] ?? stop("--name needs a value")) : "biloa-lp");
+  if (rest.includes("--help") || rest.includes("-h")) return console.log(USAGE);
+  if (cmd === "start" && rest[0] && !rest[0].startsWith("-")) {
+    if (existsSync(rest[0]) && statSync(rest[0]).isDirectory()) stop(`${rest[0]} is a directory: biloa-lp start --dir ${rest[0]}`);
+    if (rest.length > 1) stop("start <config.json> takes no other arguments");
+    return runLp(rest[0]);
+  }
+  // Each command takes only its own flags, each value once and never another flag.
+  const FLAGS: Record<string, string[]> = {
+    start: ["--dir", "--rpc-file", "--spread", "--min", "--max", "--open", "--share", "--relay"],
+    setup: ["--name", "--rpc-file"],
+    fund: ["--dir", "--name"],
+    status: ["--dir", "--name"],
+    unlist: ["--dir", "--name"],
+    withdraw: ["--dir", "--name"],
+  };
+  const valued = FLAGS[cmd ?? ""] ?? [];
+  const switches = cmd === "start" ? ["--fund"] : [];
+  let positional = 0;
+  for (const [i, x] of rest.entries()) {
+    if (valued.includes(rest[i - 1] ?? "")) continue;
+    if (!x.startsWith("-")) {
+      // Only withdraw takes one: the address.
+      if (cmd !== "withdraw" || ++positional > 1) stop(`${cmd} does not take ${x}; see biloa-lp --help`);
+      continue;
+    }
+    if (!valued.includes(x) && !switches.includes(x)) stop(`${cmd} does not take ${x}; see biloa-lp --help`);
+    if (rest.indexOf(x) !== i) stop(`${x} is given twice`);
+  }
+  const opt = (flag: string) => {
+    const i = rest.indexOf(flag);
+    if (i < 0) return undefined;
+    const v = rest[i + 1];
+    if (v === undefined || v.startsWith("--")) stop(`${flag} needs a value`);
+    return v;
+  };
+  const [dir, name] = [opt("--dir"), opt("--name")];
+  if (dir !== undefined && name !== undefined) stop("--dir and --name exclude each other");
+  // Without either: start uses ~/.biloa/lp; the other commands use whichever LP this machine has.
+  let service = name !== undefined || cmd === "setup";
+  if (dir === undefined && !service && cmd !== "start" && process.getuid?.() === 0 && existsSync("/etc/biloa-lp/lp.json")) {
+    if (existsSync(`${DEFAULT_HOME}/lp.json`)) stop(`this machine has two LPs: pass --dir ${DEFAULT_HOME} or --name biloa-lp`);
+    service = true;
+  }
+  const p = dir !== undefined ? homePaths(dir) : service ? paths(name ?? "biloa-lp") : homePaths(DEFAULT_HOME);
+  if (cmd === "setup" && p.home) stop("setup runs an LP as system services; for an LP from a directory use biloa-lp start --dir");
+  if (cmd === "start") {
+    if (!p.home) stop("start takes --dir, or a config file; services run through biloa-lp setup");
+    return startHome(p, { relay: opt("--relay"), rpcFrom: opt("--rpc-file"), fund: rest.includes("--fund"), spread: opt("--spread"), min: opt("--min"), max: opt("--max"), open: opt("--open"), share: opt("--share") });
+  }
   // Ctrl-C, a closed terminal or a kill during a long wait still start a paused LP again.
   for (const [sig, code] of [["SIGINT", 130], ["SIGHUP", 129], ["SIGTERM", 143]] as const) {
     process.on(sig, () => {
@@ -782,12 +1035,11 @@ async function main() {
       process.exit(code);
     });
   }
-  const r = rest.indexOf("--rpc-file");
-  if (cmd === "setup") await setup(p, r >= 0 ? (rest[r + 1] ?? stop("--rpc-file needs a path")) : undefined);
+  if (cmd === "setup") await setup(p, opt("--rpc-file"));
   else if (cmd === "fund") await fundAgain(p);
   else if (cmd === "status") await status(p);
   else if (cmd === "unlist") await unlist(p);
-  else if (cmd === "withdraw") await withdraw(p, rest.find((x, j) => !x.startsWith("--") && rest[j - 1] !== "--name"));
+  else if (cmd === "withdraw") await withdraw(p, rest.find((x, j) => !x.startsWith("--") && rest[j - 1] !== "--name" && rest[j - 1] !== "--dir"));
   else {
     console.log(USAGE);
     process.exitCode = 2;
@@ -796,7 +1048,7 @@ async function main() {
 }
 
 main().catch((e) => {
-  if (process.argv[2] === "start") lpFailed(e);
+  if (process.argv[2] === "start" && process.argv[3] && !process.argv[3].startsWith("-") && !(e instanceof Stop)) lpFailed(e);
   say(`BILOA_LP_STOP ${e instanceof Stop ? e.message : clean(e)}`);
   void resume(true).finally(() => process.exit(1));
 });

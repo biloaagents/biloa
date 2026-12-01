@@ -355,6 +355,7 @@ export class LpEngine {
   private struck = new Set<string>();
   private caps: { hype: bigint; usdc: bigint } = { hype: 0n, usdc: 0n };
   private sending: Promise<unknown> = Promise.resolve();
+  private halted = false;
   readonly core;
 
   constructor(private cfg: LpConfig) {
@@ -395,6 +396,18 @@ export class LpEngine {
   private set(s: Swap, change: Partial<Swap>) {
     Object.assign(s, change);
     this.save();
+  }
+
+  /** Sends an Elysium transaction of the LP's own (such as its listing) in turn with the swaps' ones. */
+  transact(fn: () => Promise<Hex | null>): Promise<Hex | null> {
+    return this.serial(fn);
+  }
+
+  /** Starts no more swap steps; resolves once the running steps and queued transactions have ended (receipt waits can take minutes). */
+  async halt(): Promise<void> {
+    this.halted = true;
+    while (this.busy.size) await new Promise((r) => setTimeout(r, 200));
+    await this.sending;
   }
 
   /** Sends Elysium transactions one at a time and waits for each, so no two take the same nonce. */
@@ -1133,6 +1146,7 @@ export class LpEngine {
 
   /** Moves every open swap forward. Call it every few seconds. */
   async tick(): Promise<void> {
+    if (this.halted) return;
     for (const s of this.swaps.values()) {
       if (!OPEN.includes(s.stage) || this.busy.has(s.id)) continue;
       this.exclusive(s.id, () => this.step(s)).catch((e) => {
