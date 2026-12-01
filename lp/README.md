@@ -1,6 +1,6 @@
 # Biloa LP agent
 
-The LP agent for [Biloa Agents](https://github.com/biloaagents/biloa). It quotes and settles atomic USDC swaps between HyperCore (Hyperliquid) and Elysium, and earns its spread on every swap. `biloa-lp setup` takes a server from a funded HyperCore account to a live LP listed in BiloaRegistry, where takers find it.
+The LP agent for [Biloa Agents](https://biloaagents.xyz), with its source on [GitHub](https://github.com/biloaagents/biloa). It quotes and settles atomic USDC swaps between HyperCore (Hyperliquid) and Elysium, and earns its spread on every swap. `biloa-lp setup` takes a server from a funded HyperCore account to a live LP listed in BiloaRegistry, where takers find it.
 
 ## What you need
 
@@ -20,9 +20,9 @@ sudo biloa-lp setup
 
 Setup asks for:
 
-1. **The LP wallet.** It creates a new one, or imports a key that nothing else uses. The key stays on this server in `/etc/biloa-lp`, readable by root only.
-2. **The RPC URL and the settings.** Spread (default 20 bps), smallest and largest swap (10 and 200 USDC), swaps open at once (4) and the local port (18760).
-3. **The public URL and the tunnel token.**
+1. A wallet for the LP. Setup creates a new one, or imports a key that nothing else uses. The key stays on this server in `/etc/biloa-lp`, readable by root only.
+2. The RPC URL and the settings: spread (default 20 bps), smallest and largest swap (10 and 200 USDC), swaps open at once (4) and the local port (18760).
+3. The public URL and the tunnel token.
 
 Then it stops and shows the wallet address. Send USDC to that address on Hyperliquid and run `sudo biloa-lp setup` again. Setup picks up where it left off:
 

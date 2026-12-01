@@ -1,6 +1,6 @@
 # Biloa SDK
 
-TypeScript SDK for [Biloa Agents](https://github.com/biloaagents/biloa). It swaps USDC between HyperCore (Hyperliquid) and Elysium in one atomic step. No custodian holds the funds and no bridge sits in between.
+TypeScript SDK for [Biloa Agents](https://biloaagents.xyz), with its source on [GitHub](https://github.com/biloaagents/biloa). It swaps USDC between HyperCore (Hyperliquid) and Elysium in one atomic step. No custodian holds the funds and no bridge sits in between.
 
 An agent asks the LPs listed on chain for quotes, picks the best one, and the swap settles on both chains or on neither.
 
@@ -78,7 +78,7 @@ for (const r of await resumeSwaps(taker)) console.log(r.id, r.result);
 - A little HYPE on Elysium for gas.
 - An Elysium RPC URL.
 
-Each swap also pays HyperCore's 1 USDC activation fee for its new escrow account. BiloaLock takes a protocol fee of 3 bps when a lock is claimed, and a single swap is capped at 1,000 USDC.
+The 1 USDC in both cases is HyperCore's activation fee for the swap's new escrow account; in swaps to HyperCore, the extra 0.01 USDC stays in the escrow so the LP can see that the account is open. BiloaLock takes a protocol fee of 3 bps when a lock is claimed, and a single swap is capped at 1,000 USDC.
 
 ## Mainnet contracts
 

@@ -1,6 +1,6 @@
 {
   "name": "@biloa/sdk",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Biloa SDK: atomic swaps between Elysium and HyperCore with ECDSA adaptor signatures",
   "keywords": [
     "biloa",
@@ -12,7 +12,7 @@
     "ai-agents",
     "ecdsa"
   ],
-  "homepage": "https://github.com/biloaagents/biloa#readme",
+  "homepage": "https://biloaagents.xyz",
   "bugs": {
     "url": "https://github.com/biloaagents/biloa/issues"
   },
