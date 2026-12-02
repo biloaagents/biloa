@@ -5,7 +5,8 @@ import { createInterface } from "node:readline";
 import { join } from "node:path";
 import { fail, say } from "./common.js";
 
-const MAIN = join(import.meta.dirname, "../../mcp/dist/src/main.js");
+// BILOA_MCP_MAIN runs another copy of the server, such as the one installed from a packed release.
+const MAIN = process.env.BILOA_MCP_MAIN ?? join(import.meta.dirname, "../../mcp/dist/src/main.js");
 export const clean = (s: string) => s.replace(/\b[a-z]+:\/\/\S+/gi, "[url]");
 
 /** The server as an MCP client starts it: its own process, newline JSON-RPC on stdin and stdout. */

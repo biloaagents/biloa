@@ -18,7 +18,7 @@ async function main() {
   const fresh = (await heldUsdc(NET, to as Address)) === 0n;
   // A send to a new account pays HyperCore's 1 USDC account fee.
   if (perp < amount + parseUnits("1", 8)) fail(`P holds ${formatUnits(perp, 8)} USDC on perp, too little to send ${usdc}`);
-  say(`PLAN P ${P.address} sends ${usdc} USDC to ${to} on HyperCore${fresh ? " (a new account: 1 USDC goes to HyperCore's account fee)" : ""}; P keeps about ${formatUnits(perp - amount, 8)}`);
+  say(`PLAN P ${P.address} sends ${usdc} USDC to ${to} on HyperCore${fresh ? " (it holds no USDC now: if it was never opened, 1 USDC goes to HyperCore's account fee)" : ""}; P keeps about ${formatUnits(perp - amount, 8)}`);
   if (!process.stdin.isTTY) fail("run this from a terminal: it asks before it moves funds");
   const rl = createInterface({ input: process.stdin });
   say("CONFIRM type yes and press Enter to send; anything else stops here");

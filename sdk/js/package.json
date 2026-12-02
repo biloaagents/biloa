@@ -1,6 +1,6 @@
 {
   "name": "@biloa/sdk",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "Biloa SDK: atomic swaps between Elysium and HyperCore with ECDSA adaptor signatures",
   "keywords": [
     "biloa",

@@ -1,6 +1,6 @@
 {
   "name": "@biloa/lp",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "Biloa LP agent: quotes and settles swaps between Elysium and HyperCore",
   "keywords": [
     "biloa",
