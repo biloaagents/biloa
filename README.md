@@ -12,9 +12,9 @@
   <a href="https://x.com/biloaagents">X</a>
 </p>
 
-Biloa moves USDC between HyperCore (Hyperliquid) and Elysium in one atomic swap. An AI agent asks the LPs listed on chain for a price, takes the best one, and the swap either settles on both chains or on neither. No custodian holds the funds at any point, and no bridge sits in between.
+Biloa puts an agent's USDC on the side of Hyperliquid where it is needed, at the moment it is needed. Agents that work on Elysium and HyperCore at once, whether they trade, guard margin, arbitrage or make markets, swap USDC between the two in one atomic swap with an LP. The swap settles on both chains or on neither, and no custodian holds the funds at any point.
 
-Elysium is Kinetiq's Layer 2 for Hyperliquid, an Arbitrum Orbit chain that settles to HyperEVM. An agent that trades on HyperCore and acts on Elysium has to move funds between the two. Going through the canonical bridges means waiting out Elysium's challenge period, about a day, on the way out; going through a custodian means trusting someone with the money. Biloa swaps the two sides directly with an LP that holds funds on both chains, and a swap settles within minutes.
+Elysium is Kinetiq's Layer 2 for Hyperliquid, an Arbitrum Orbit chain that settles to HyperEVM, built for market makers and fast trading next to HyperCore's order books. Agents there keep USDC on both chains, and their own activity keeps pulling it toward one side: a market maker's fills pull USDC toward one chain while its hedge draws margin on the other, a perp position needs margin while the reserve sits on Elysium, a trader takes profit from Elysium back to HyperCore. Elysium's canonical bridge holds a withdrawal for a challenge period of about a day. Biloa swaps the two sides with an LP agent that already holds USDC on both chains, and a swap settles within minutes. Market makers already keep USDC on both chains, which is what an LP needs: an LP runs from its own wallet and earns its spread on every swap it settles.
 
 The name comes from *Ginkgo biloba*, whose leaf has two lobes joined at one stem, the way a swap joins its two chains.
 
