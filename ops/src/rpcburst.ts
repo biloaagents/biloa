@@ -1,6 +1,7 @@
 // The default Elysium RPC on mainnet: the public endpoint asked in a burst without retries (how
 // often it turns requests away), then through elysiumTransport (every request must get its answer),
 // then own endpoints that refuse or never answer, which must fall back to the public one in seconds.
+// Bursts use client.request: getBlockNumber shares one request among concurrent calls.
 import { createServer } from "node:net";
 import { ELYSIUM_PUBLIC_RPC, elysiumMainnet, elysiumTransport, rateLimited } from "@biloa/sdk";
 import { createPublicClient, http } from "viem";
@@ -8,10 +9,24 @@ import { fail, say } from "./common.js";
 
 const BURST = 60;
 
+// The public RPC's answers as they arrive: requests sent and refusals for rate.
+const seen = { sent: 0, refused: 0 };
+const realFetch = globalThis.fetch;
+globalThis.fetch = async (input, init) => {
+  const ours = String(input instanceof Request ? input.url : input).startsWith(ELYSIUM_PUBLIC_RPC);
+  if (ours) seen.sent++;
+  const res = await realFetch(input, init);
+  if (ours && (res.status === 429 || (res.ok && (await res.clone().text()).includes("-32017")))) seen.refused++;
+  return res;
+};
+
 async function burst(client: ReturnType<typeof createPublicClient>) {
-  const all = await Promise.allSettled(Array.from({ length: BURST }, () => client.getBlockNumber({ cacheTime: 0 })));
-  const refused = all.filter((r) => r.status === "rejected") as PromiseRejectedResult[];
-  return { refused: refused.length, forRate: refused.filter((r) => rateLimited(r.reason)).length, why: refused[0] ? String(refused[0].reason?.shortMessage ?? refused[0].reason).slice(0, 160) : "" };
+  Object.assign(seen, { sent: 0, refused: 0 });
+  const all = await Promise.allSettled(Array.from({ length: BURST }, () => client.request({ method: "eth_blockNumber" })));
+  if (seen.sent < BURST) fail(`a burst of ${BURST} sent only ${seen.sent} requests`);
+  const refused = (all.filter((r) => r.status === "rejected") as PromiseRejectedResult[]).map((r) => r.reason);
+  const other = refused.find((e) => !rateLimited(e)) ?? refused[0];
+  return { refused: refused.length, forRate: refused.filter((e) => rateLimited(e)).length, why: other ? String(other?.shortMessage ?? other).slice(0, 160) : "" };
 }
 
 const chain = elysiumMainnet();
@@ -19,12 +34,14 @@ const raw = createPublicClient({ chain, transport: http(ELYSIUM_PUBLIC_RPC, { re
 if ((await raw.getChainId()) !== 99901) fail("the public RPC does not serve Elysium mainnet");
 const r = await burst(raw);
 say(`BURST_RAW ${BURST} requests at once to the public RPC without retries: ${r.refused} refused, ${r.forRate} of them for rate${r.why ? ` (${r.why})` : ""}`);
+if (r.refused > r.forRate) fail(`a request failed for another reason than rate (${r.why})`);
 
 await new Promise((ok) => setTimeout(ok, 5_000));
 const patient = createPublicClient({ chain, transport: elysiumTransport() });
 const p = await burst(patient);
 if (p.refused) fail(`through elysiumTransport ${p.refused} of ${BURST} requests still failed (${p.why})`);
-say(`BURST_OK ${BURST} requests at once through elysiumTransport, all answered`);
+say(`BURST_OK ${BURST} requests at once through elysiumTransport, all answered; ${seen.refused} rate refusals waited out in ${seen.sent} requests`);
+if (!seen.refused) say("RETRY_NOT_EXERCISED the public RPC refused nothing this time, so the wait path did not run");
 
 const down = createPublicClient({ chain: elysiumMainnet("https://127.0.0.1:9"), transport: elysiumTransport("https://127.0.0.1:9") });
 if ((await down.getChainId()) !== 99901) fail("the fallback did not reach Elysium mainnet");
