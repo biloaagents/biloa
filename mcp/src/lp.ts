@@ -6,7 +6,7 @@ import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { MAINNET, REGISTRY_ABI, elysiumMainnet, elysiumTransport } from "@biloa/sdk";
-import { type FileConfig, mustAct, relayEndpoint } from "@biloa/lp";
+import { type FileConfig, mustAct, rebalanceStatus, relayEndpoint } from "@biloa/lp";
 import { key, secret } from "@biloa/lp/dist/src/config.js";
 import { holderOf } from "@biloa/lp/dist/src/lock.js";
 import { createPublicClient } from "viem";
@@ -48,6 +48,9 @@ export async function lpStatus(a: Record<string, unknown>): Promise<string> {
       listed: listed || false,
       relayConnected: viaRelay ? relay?.connected === true : undefined,
       settings: { spreadBps: cfg.spreadBps, minUsdc: cfg.minUsdc, maxUsdc: cfg.maxUsdc, maxOpen: cfg.maxOpen },
+      // Off when null or missing; withdraw: whether USDC comes back from Elysium by itself (about a day).
+      rebalance: cfg.rebalance ?? null,
+      rebalanceMoves: rebalanceStatus(stateFile),
       balances: await balances({ publicClient: client }, address),
       swapsItMustStillActOn: mustAct(state).length,
       log: tail(`${dir}/lp.log`, 12),

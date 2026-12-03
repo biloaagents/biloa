@@ -2,7 +2,7 @@
 // biloa-lp: one command from a funded HyperCore account to a live, listed Biloa LP on mainnet.
 //   biloa-lp setup  [--name N] [--rpc-file F]   wallet, RPC, settings, public URL, funding, services, listing
 //   biloa-lp fund   [--name N]   moves HyperCore USDC to Elysium again; the LP pauses meanwhile
-//   biloa-lp status [--name N]   service, listing, public URL and balances
+//   biloa-lp status [--name N]   service, listing, public URL, balances and the LP's own fund moves
 //   biloa-lp unlist [--name N]   leaves BiloaRegistry
 //   biloa-lp withdraw <address> [--name N]   after unlist: sends all the LP's funds to <address>
 //                                (HyperCore and Elysium, no bridge) and turns the LP off
@@ -48,6 +48,7 @@ import { elysiumChain, key, secret } from "./config.js";
 import { ensureStandard, fund } from "./fund.js";
 import { CHAIN_ID, EVM_USDC, HYPEREVM_CHAIN_ID, HYPEREVM_RPC, LOCK, NETWORK, REGISTRY, RELAY, USDC } from "./mainnet.js";
 import { holdDir, holderOf } from "./lock.js";
+import { type RebalanceSettings, rebalanceMoves, rebalanceStatus } from "./rebalance.js";
 import { relayEndpoint } from "./relay.js";
 import { type FileConfig, type LpHandle, STOP_WAIT_MS, fromFile, lpFailed, mustAct, runLp, startLp as startAgent } from "./run.js";
 import { clean } from "./server.js";
@@ -221,6 +222,46 @@ function ask(question: string, o: { hidden?: boolean; fallback?: string } = {}):
 }
 
 const confirm = async (what: string) => (await ask(`CONFIRM type yes to ${what}; anything else stops here`)) === "yes";
+
+async function askYesNo(question: string, fallback: "yes" | "no"): Promise<boolean> {
+  for (;;) {
+    const a = await ask(`${question}? yes or no`, { fallback });
+    if (a === "yes" || a === "no") return a === "yes";
+    say("  answer yes or no");
+  }
+}
+
+/**
+ * The LP's rebalancing from a --rebalance or --no-rebalance switch and what it kept. It is chosen
+ * in a terminal only: an LP that never chose keeps it off (undefined) until a run from one asks.
+ */
+async function rebalanceFrom(flag: "on" | "off" | undefined, kept: RebalanceSettings | null | undefined, share: number): Promise<RebalanceSettings | null | undefined> {
+  if (flag === "off" || (flag === undefined && kept === null)) return null;
+  if (flag === undefined && kept) return { share, withdraw: kept.withdraw };
+  if (!process.stdin.isTTY) return flag === "on" ? stop("--rebalance asks whether USDC may come back from Elysium: run it from a terminal") : undefined;
+  if (flag === undefined) {
+    say("While it runs, the LP can keep its split by itself: its quotes follow its stock, and it moves USDC from HyperCore to Elysium when Elysium runs low (minutes).");
+    if (!(await askYesNo("Let the LP keep both sides stocked by itself", "yes"))) return null;
+  }
+  say("When HyperCore runs low, the LP first prices swaps so takers refill it. It can also bring USDC back from Elysium by itself, through Elysium's bridge; that USDC reaches HyperCore about a day later.");
+  return { share, withdraw: await askYesNo("Let the LP bring USDC back from Elysium by itself", "no") };
+}
+
+function sayRebalance(r: RebalanceSettings | null | undefined) {
+  if (r === undefined) return say("REBALANCE not chosen yet, so off: a run from a terminal asks");
+  if (!r) return say("REBALANCE off: the LP takes its plain spread and moves no funds by itself (--rebalance turns it on)");
+  say(`REBALANCE on: quotes follow the LP's stock, Elysium is topped up from HyperCore when it runs low, ${r.share}% of the USDC aimed at Elysium; ${r.withdraw ? "USDC comes back from Elysium by itself when HyperCore stays short (about a day)" : "no USDC comes back from Elysium by itself"}`);
+}
+
+/**
+ * The running LP's own moves between its sides: those sending funds now, or (`all`) any under
+ * way. Funds are not moved by hand beside the first; withdrawing all waits for every one.
+ */
+function rebalancing(p: Paths, all = false): string[] {
+  return rebalanceMoves(p.statePath)
+    .filter((m) => all || m.sending)
+    .map((m) => m.what);
+}
 
 async function askNumber(question: string, fallback: string, ok: (v: number) => boolean): Promise<string> {
   for (;;) {
@@ -407,7 +448,7 @@ function checkUnit(unit: string, path: string) {
 
 // --- setup ---
 
-async function setup(p: Paths, rpcFrom?: string) {
+async function setup(p: Paths, rpcFrom?: string, rebalanceFlag?: "on" | "off") {
   // --- this machine: root, systemd, node, cloudflared, and a sandbox the agent loads in ---
   if (process.getuid?.() !== 0) stop("run setup as root: it installs system services");
   if (!which("systemctl") || !which("journalctl") || !which("systemd-run")) stop("setup needs systemd");
@@ -609,18 +650,27 @@ WantedBy=multi-user.target
 
   // --- funds: USDC on both sides and HYPE for Elysium gas, moved with the LP paused ---
   pause(p);
+  // Read with the LP paused, so no move starts after the look.
+  const moving = rebalancing(p);
   const share = Number(await askNumber("Share of the USDC to keep on Elysium, in percent", "50", (v) => v >= 10 && v <= 90));
-  const funded = await fund({
-    account: c.account,
-    elysium: c.publicClient,
-    clock: await Clock.of(NETWORK),
-    dir: p.dir,
-    elysiumShare: share,
-    minUsdc: cfg.minUsdc,
-    say,
-    confirm: () => confirm("move these funds"),
-  });
-  if (funded === "declined") stop("no funds moved; run setup again when ready");
+  cfg = { ...cfg, rebalance: await rebalanceFrom(rebalanceFlag, cfg.rebalance, share) };
+  sayRebalance(cfg.rebalance);
+  writeConfig(p, cfg, (await listedAt(c)) === endpoint);
+  // The settings and the listing still apply; only funding waits for the LP's own moves to end.
+  if (moving.length) say(`FUND_SKIPPED the LP is moving funds between its sides (${moving.join(", ")}); run setup again to fund once biloa-lp status shows them done`);
+  else {
+    const funded = await fund({
+      account: c.account,
+      elysium: c.publicClient,
+      clock: await Clock.of(NETWORK),
+      dir: p.dir,
+      elysiumShare: share,
+      minUsdc: cfg.minUsdc,
+      say,
+      confirm: () => confirm("move these funds"),
+    });
+    if (funded === "declined") stop("no funds moved; run setup again when ready");
+  }
   await startLp(p);
 
   // --- quotes through the public URL, then the listing ---
@@ -652,6 +702,8 @@ interface HomeFlags {
   max?: string;
   open?: string;
   share?: string;
+  /** --rebalance or --no-rebalance. */
+  rebalance?: "on" | "off";
 }
 
 /** A setting from its flag, else the last run's, else its default; refused when out of range. */
@@ -677,6 +729,7 @@ async function startHome(p: Paths, f: HomeFlags) {
   const preparing = !existsSync(prepared) || f.fund || inTransit(p);
   // Funds move only while no swap needs them where they are.
   if (preparing && busySwaps(p).length) stop(`the LP has open swaps (${busySwaps(p).join(", ")}); funds move only once they are settled`);
+  if (preparing && rebalancing(p).length) stop(`the LP is moving funds between its sides (${rebalancing(p).join(", ")}); start it without --fund and let it finish`);
 
   // --- the LP's wallet: one key for HyperCore and Elysium, made here once and never printed ---
   const keyFile = `${p.dir}/lp.key`;
@@ -691,8 +744,16 @@ async function startHome(p: Paths, f: HomeFlags) {
   const minUsdc = setting("min", f.min, kept?.minUsdc, "10", (v) => v >= 10 && v <= cap);
   const maxUsdc = setting("max", f.max, kept?.maxUsdc, String(Math.min(200, cap)), (v) => v >= Number(minUsdc) && v <= cap);
   const maxOpen = Number(setting("open", f.open, kept?.maxOpen, "4", (v) => Number.isInteger(v) && v >= 1 && v <= 4));
-  const share = Number(setting("share", f.share, undefined, "50", (v) => v >= 10 && v <= 90));
+  let share = Number(setting("share", f.share, kept?.rebalance?.share, "50", (v) => v >= 10 && v <= 90));
+  // An LP prepared before it kept its share is asked for it once, before it keeps that split; so is
+  // one whose rebalancing was off (no share kept) and is turned on again.
+  const askShare = (kept?.rebalance === undefined && !preparing && f.rebalance !== "off") || (kept?.rebalance === null && f.rebalance === "on");
+  if (kept && askShare && f.share === undefined && process.stdin.isTTY) {
+    share = Number(await askNumber("Share of the USDC the LP keeps on Elysium, in percent", "50", (v) => v >= 10 && v <= 90));
+  }
   say(`SETTINGS spread ${spreadBps} bps, ${minUsdc} to ${maxUsdc} USDC a swap, up to ${maxOpen} at once`);
+  const rebalance = await rebalanceFrom(f.rebalance, kept?.rebalance, share);
+  sayRebalance(rebalance);
 
   // --- funds: the first run waits for USDC on HyperCore, then puts the chosen share on Elysium ---
   if (preparing) {
@@ -734,7 +795,7 @@ async function startHome(p: Paths, f: HomeFlags) {
   if (!list) say("UNLISTED the LP runs and settles its swaps, but takers do not find it; run start from a terminal to list it");
   writeConfig(
     p,
-    { network: NETWORK, chainId: CHAIN_ID, rpcFile: `${p.dir}/rpc_url`, coreKeyFile: keyFile, elysiumKeyFile: keyFile, lock: LOCK, usdc: USDC, spreadBps, minUsdc, maxUsdc, maxOpen, usdcOnly: true, stateFile: p.stateFile, relay },
+    { network: NETWORK, chainId: CHAIN_ID, rpcFile: `${p.dir}/rpc_url`, coreKeyFile: keyFile, elysiumKeyFile: keyFile, lock: LOCK, usdc: USDC, spreadBps, minUsdc, maxUsdc, maxOpen, usdcOnly: true, stateFile: p.stateFile, relay, rebalance },
     list,
   );
   // Stopping is safe while no swap needs the LP; with some open, a first Ctrl-C only warns.
@@ -774,6 +835,9 @@ async function fundAgain(p: Paths) {
   // An LP an earlier run left stopped for a deposit in transit is started again at the end.
   if (!p.home && inTransit(p) && !active(p.service)) paused = p;
   pause(p);
+  // Read with the LP paused, so no move starts after the look.
+  const moving = rebalancing(p);
+  if (moving.length) stop(`the LP is moving funds between its sides (${moving.join(", ")}); biloa-lp status shows when it is done`);
   const share = Number(await askNumber("Share of the USDC to keep on Elysium, in percent", "50", (v) => v >= 10 && v <= 90));
   const funded = await fund({
     account: c.account,
@@ -786,6 +850,11 @@ async function fundAgain(p: Paths) {
     confirm: () => confirm("move these funds"),
   });
   if (funded === "declined") say("no funds moved");
+  // The split just made is the one the LP keeps from now on.
+  else if (cfg.rebalance && cfg.rebalance.share !== share) {
+    writeConfig(p, { ...cfg, rebalance: { ...cfg.rebalance, share } }, !!cfg.registry);
+    say(`REBALANCE the LP keeps ${share}% on Elysium from now on`);
+  }
 }
 
 async function status(p: Paths) {
@@ -797,6 +866,8 @@ async function status(p: Paths) {
   say(listed ? `LISTED at ${new URL(listed).host}` : "NOT LISTED in BiloaRegistry");
   if (listed) await quotesThrough(listed, c, cfg.minUsdc).catch((e) => say(`QUOTE_FAILED ${clean(e)}`));
   await balances(c);
+  sayRebalance(cfg.rebalance);
+  for (const line of rebalanceStatus(p.statePath)) say(line);
 }
 
 /**
@@ -853,6 +924,8 @@ async function withdraw(p: Paths, toArg: string | undefined) {
   // Unlisted in the config too, so no restart lists it again.
   writeConfig(p, cfg, false);
   pause(p);
+  const moving = rebalancing(p, true);
+  if (moving.length) stop(`the LP is moving funds between its sides (${moving.join(", ")}); start it again and keep it running until biloa-lp status shows them done, then withdraw`);
 
   const u8 = (v: string) => parseUnits(v, 8);
   const meta = (await info(NETWORK, { type: "spotMeta" })) as { tokens: { name: string; tokenId: string; weiDecimals: number }[] };
@@ -964,16 +1037,20 @@ async function withdraw(p: Paths, toArg: string | undefined) {
   else say("BILOA_LP_WITHDRAW_OK the LP is off; what is left above is gas dust");
 }
 
-const USAGE = `biloa-lp start [--dir DIR] [--rpc-file FILE] [--spread BPS] [--min USDC] [--max USDC] [--open N] [--share PCT] [--fund] [--relay URL]
+const USAGE = `biloa-lp start [--dir DIR] [--rpc-file FILE] [--spread BPS] [--min USDC] [--max USDC] [--open N] [--share PCT] [--fund] [--relay URL] [--rebalance | --no-rebalance]
     runs an LP in the foreground from DIR (default ~/.biloa/lp), reached through the Biloa relay.
     The first run makes its wallet, waits for USDC on HyperCore, splits it between HyperCore and
     Elysium (--share, default 50%) and lists the LP, each after a yes. --fund splits it again.
-biloa-lp status   [--dir DIR | --name NAME]   listing, quotes and balances
+    While it runs, the LP keeps that split: quotes follow its stock, Elysium is topped up from
+    HyperCore when it runs low, and USDC comes back from Elysium (about a day) only if allowed.
+    --no-rebalance turns that off; --rebalance turns it on and asks again about bringing USDC back.
+biloa-lp status   [--dir DIR | --name NAME]   listing, quotes, balances and the LP's own fund moves
 biloa-lp fund     [--dir DIR | --name NAME]   moves HyperCore USDC to Elysium again (the LP stopped)
 biloa-lp unlist   [--dir DIR | --name NAME]   leaves BiloaRegistry
 biloa-lp withdraw <address> [--dir DIR | --name NAME]   after unlist: sends all the LP's funds to <address>
-biloa-lp setup    [--name NAME] [--rpc-file FILE]   as root: an LP as system services behind your own
-    Cloudflare Tunnel and domain (wallet, settings, public URL, funding, services, listing)
+biloa-lp setup    [--name NAME] [--rpc-file FILE] [--rebalance | --no-rebalance]   as root: an LP as system
+    services behind your own Cloudflare Tunnel and domain (wallet, settings, public URL, funding,
+    services, listing); it keeps the split as start does
 biloa-lp start <config.json>   runs the agent from a config file (what the service runs)
 Without --dir or --name, commands use ~/.biloa/lp, or the service LP biloa-lp when it exists and this runs as root.`;
 
@@ -999,7 +1076,7 @@ async function main() {
     withdraw: ["--dir", "--name"],
   };
   const valued = FLAGS[cmd ?? ""] ?? [];
-  const switches = cmd === "start" ? ["--fund"] : [];
+  const switches = cmd === "start" ? ["--fund", "--rebalance", "--no-rebalance"] : cmd === "setup" ? ["--rebalance", "--no-rebalance"] : [];
   let positional = 0;
   for (const [i, x] of rest.entries()) {
     if (valued.includes(rest[i - 1] ?? "")) continue;
@@ -1019,6 +1096,8 @@ async function main() {
     return v;
   };
   const [dir, name] = [opt("--dir"), opt("--name")];
+  if (rest.includes("--rebalance") && rest.includes("--no-rebalance")) stop("--rebalance and --no-rebalance exclude each other");
+  const rebalanceFlag = rest.includes("--rebalance") ? "on" : rest.includes("--no-rebalance") ? "off" : undefined;
   if (dir !== undefined && name !== undefined) stop("--dir and --name exclude each other");
   // Without either: start uses ~/.biloa/lp; the other commands use whichever LP this machine has.
   let service = name !== undefined || cmd === "setup";
@@ -1030,7 +1109,7 @@ async function main() {
   if (cmd === "setup" && p.home) stop("setup runs an LP as system services; for an LP from a directory use biloa-lp start --dir");
   if (cmd === "start") {
     if (!p.home) stop("start takes --dir, or a config file; services run through biloa-lp setup");
-    return startHome(p, { relay: opt("--relay"), rpcFrom: opt("--rpc-file"), fund: rest.includes("--fund"), spread: opt("--spread"), min: opt("--min"), max: opt("--max"), open: opt("--open"), share: opt("--share") });
+    return startHome(p, { relay: opt("--relay"), rpcFrom: opt("--rpc-file"), fund: rest.includes("--fund"), spread: opt("--spread"), min: opt("--min"), max: opt("--max"), open: opt("--open"), share: opt("--share"), rebalance: rebalanceFlag });
   }
   // Ctrl-C, a closed terminal or a kill during a long wait still start a paused LP again.
   for (const [sig, code] of [["SIGINT", 130], ["SIGHUP", 129], ["SIGTERM", 143]] as const) {
@@ -1040,7 +1119,7 @@ async function main() {
       process.exit(code);
     });
   }
-  if (cmd === "setup") await setup(p, opt("--rpc-file"));
+  if (cmd === "setup") await setup(p, opt("--rpc-file"), rebalanceFlag);
   else if (cmd === "fund") await fundAgain(p);
   else if (cmd === "status") await status(p);
   else if (cmd === "unlist") await unlist(p);

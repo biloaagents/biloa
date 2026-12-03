@@ -7,6 +7,8 @@ import { privateKeyToAccount } from "viem/accounts";
 import { elysiumChain, key, secret } from "./config.js";
 import { LpEngine } from "./engine.js";
 import { holdDir } from "./lock.js";
+import { LOCK, USDC } from "./mainnet.js";
+import { type RebalanceSettings, Rebalancer, rebalanceMoves } from "./rebalance.js";
 import { connectRelay, relayEndpoint } from "./relay.js";
 import { clean, startServer } from "./server.js";
 
@@ -33,6 +35,11 @@ export interface LpSettings {
   registry?: Address;
   /** True when the LP is reached only through a Cloudflare Tunnel on this machine. */
   behindTunnel?: boolean;
+  /**
+   * Mainnet only: quotes skewed by the LP's stock, and its own funds moved between the sides as it
+   * runs (see rebalance.ts). Left out, the LP takes its plain spread and moves nothing.
+   */
+  rebalance?: RebalanceSettings | null;
 }
 
 /** The config file of a running LP: its settings, with its keys and RPC URL in 0600 files. */
@@ -101,6 +108,12 @@ export async function startLp(o: LpOptions): Promise<LpHandle> {
   const endpoint = listing ? checkEndpoint(listing).toString() : undefined;
   if (o.host !== undefined && o.port === undefined) throw new Error("host needs a port");
   if (o.port === undefined && !o.relay) throw new Error("an LP without a relay needs host and port");
+  const r = o.rebalance;
+  if (r) {
+    if (o.network !== "Mainnet" || o.lock.toLowerCase() !== LOCK.toLowerCase() || o.usdc.toLowerCase() !== USDC.toLowerCase()) throw new Error("rebalance moves funds over mainnet bridges: it runs with the mainnet lock only");
+    if (!(r.share >= 10 && r.share <= 90) || typeof r.withdraw !== "boolean") throw new Error("rebalance takes a share from 10 to 90 and withdraw true or false");
+    if (o.elysiumKey && o.elysiumKey.toLowerCase() !== o.coreKey.toLowerCase()) throw new Error("rebalance moves funds between the LP's own accounts: it needs one key for HyperCore and Elysium");
+  }
   const chain = elysiumChain(o.chainId, o.rpcUrl ?? ELYSIUM_PUBLIC_RPC);
   const transport = elysiumTransport(o.rpcUrl);
   const publicClient = createPublicClient({ chain, transport });
@@ -117,6 +130,7 @@ export async function startLp(o: LpOptions): Promise<LpHandle> {
   holdDir(dirname(state));
   running.add(state);
   let engine: LpEngine;
+  let rebalancer: Rebalancer | undefined;
   try {
     engine = new LpEngine({
       network: o.network,
@@ -132,16 +146,28 @@ export async function startLp(o: LpOptions): Promise<LpHandle> {
       maxUsdc: o.maxUsdc,
       maxOpen: o.maxOpen,
       usdcOnly: o.usdcOnly ?? false,
+      skewShare: r ? r.share : undefined,
       stateFile: o.stateFile,
       log,
     });
     await engine.init();
+    const opts = { engine, account, elysium: publicClient, minUsdc: o.minUsdc, maxUsdc: o.maxUsdc, stateFile: o.stateFile, log };
+    if (r) rebalancer = new Rebalancer({ ...opts, settings: r });
+    else if (rebalanceMoves(o.stateFile).length) {
+      // Turned off with moves of its own under way: those are carried to their end, and no new one starts.
+      const mainnet = o.network === "Mainnet" && o.lock.toLowerCase() === LOCK.toLowerCase() && o.usdc.toLowerCase() === USDC.toLowerCase();
+      if (mainnet && (!o.elysiumKey || o.elysiumKey.toLowerCase() === o.coreKey.toLowerCase())) {
+        rebalancer = new Rebalancer({ ...opts, settings: { share: 50, withdraw: false }, finishOnly: true });
+        log(`rebalance is off; finishing the moves already under way: ${rebalanceMoves(o.stateFile).map((m) => m.what).join(", ")}`);
+      } else log(`rebalance is off and its record lists moves this LP cannot finish here: ${rebalanceMoves(o.stateFile).map((m) => m.what).join(", ")}`);
+    }
   } catch (e) {
     running.delete(state);
     throw e;
   }
   // Swaps a restart left open are settled from now on, while the relay or the listing may still wait.
   const timer = setInterval(() => void engine.tick(), 3_000);
+  rebalancer?.start();
   // Answers carry the signature of the listed key, so a relay or proxy in between cannot change them.
   const answer = async (p: string, b: unknown, ip: string, raw: Buffer) => signAnswer(elysium.account, { chainId: o.chainId, lock: o.lock }, p, raw, (await engine.handle(p, b, ip)) as object);
   let server: Awaited<ReturnType<typeof startServer>> | undefined;
@@ -178,7 +204,7 @@ export async function startLp(o: LpOptions): Promise<LpHandle> {
     clearInterval(retry);
     link?.close();
     await new Promise<void>((done) => (server ? server.close(() => done()) : done()));
-    await engine.halt();
+    await Promise.all([engine.halt(), rebalancer?.stop()]);
     running.delete(state);
   };
   try {

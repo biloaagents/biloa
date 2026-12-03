@@ -108,6 +108,11 @@ export interface LpConfig {
   maxOpen: number;
   /** Refuse HYPE on Elysium, so the LP holds only USDC there (HYPE pays its gas). */
   usdcOnly?: boolean;
+  /**
+   * Prices USDC swaps by the LP's stock: the share of its USDC it aims to keep on Elysium, in
+   * percent. Without it both directions take spreadBps.
+   */
+  skewShare?: number;
   stateFile: string;
   log: Log;
 }
@@ -286,6 +291,27 @@ export function lacking(sum: Need, have: { core: bigint; hype: bigint; usdc: big
   return null;
 }
 
+/**
+ * Spreads of the two directions for an LP holding `core` USDC free on HyperCore and `ely` on
+ * Elysium (6 decimals each), aiming at `share` percent on Elysium. The direction that drains the
+ * short side costs more and the one that refills it less, by up to `spread` in proportion to the
+ * shortfall: never below zero, never above twice the spread.
+ */
+export function skewedSpreads(spread: bigint, core: bigint, ely: bigint, share: number): { toCore: bigint; toElysium: bigint } {
+  const total = core + ely;
+  const wantEly = (total * BigInt(Math.round(share * 100))) / 10_000n;
+  const wantCore = total - wantEly;
+  if (wantEly > 0n && ely < wantEly) {
+    const d = (spread * (wantEly - ely)) / wantEly;
+    return { toCore: spread - d, toElysium: spread + d };
+  }
+  if (wantCore > 0n && core < wantCore) {
+    const d = (spread * (wantCore - core)) / wantCore;
+    return { toCore: spread + d, toElysium: spread - d };
+  }
+  return { toCore: spread, toElysium: spread };
+}
+
 /** Why a quote for `token` is refused (lower-case address), or null when the LP swaps it. */
 export function tokenRefusal(token: Address, usdc: Address, usdcOnly: boolean): string | null {
   if (token === HYPE) return usdcOnly ? "this LP swaps USDC only" : null;
@@ -311,6 +337,8 @@ export interface NonceUse {
   refundNonce?: number;
   futureNonces?: number;
   refundLeft?: number;
+  /** Current-time nonces this funding may use, when not FUND_NONCES (the LP moving its own funds). */
+  coreNonces?: number;
 }
 
 /**
@@ -328,7 +356,7 @@ export function claimRoom(swaps: NonceUse[]): number {
       if (x.id === s.id) continue;
       if (x.dir === "toCore") {
         // Funding still under way may send after the claim's nonces were kept.
-        if (x.fundedAt !== undefined && (x.fundedTo ?? Infinity) > s.claimNonce) later += FUND_NONCES;
+        if (x.fundedAt !== undefined && (x.fundedTo ?? Infinity) > s.claimNonce) later += x.coreNonces ?? FUND_NONCES;
         if ((x.refundNonce ?? 0) + PROBE_SPAN_MS > s.claimNonce) later += (x.futureNonces ?? 0) + (x.refundLeft ?? 0);
       }
       // A claim that was never sent (failed, or its lock refunded) used none of its nonces.
@@ -374,6 +402,14 @@ export class LpEngine {
   private sendingGas = new Set<string>();
   /** The last HYPE a claim needed, kept 10 s: quotes do not each ask the RPC for fees. */
   private claimCostSeen?: { at: number; cost: bigint };
+  /** HyperCore nonces of the LP's own fund moves, counted like a toCore funding; kept two hours. */
+  private ownMoves: NonceUse[] = [];
+  /** USDC the LP's own fund moves set aside while they send it, counted like a swap's. */
+  private ownHold = { core: 0n, usdc: 0n };
+  /** The LP's stock, kept 5 s so quotes do not each read it. */
+  private stockSeen?: { at: number; core: bigint; usdc: bigint };
+  /** USDC of the LP's own moves on its way to each side (6 decimals), as its rebalancer counts it. */
+  private transitSeen = { toCore: 0n, toElysium: 0n };
   private halted = false;
   readonly core;
 
@@ -554,7 +590,7 @@ export class LpEngine {
    */
   private async shortfall(uses: Need, extra: Need = NONE): Promise<string | null> {
     const now = this.cfg.clock.now();
-    const sum = { ...extra };
+    const sum = { ...extra, core: extra.core + this.ownHold.core, usdc: extra.usdc + this.ownHold.usdc };
     for (const s of this.swaps.values()) {
       const n = this.need(s, now);
       sum.core += n.core;
@@ -637,9 +673,114 @@ export class LpEngine {
     return [...this.swaps.values()].filter((x) => x.id !== self && x.dir === "toCore" && may(x)).map((x) => x.refundNonce);
   }
 
-  /** The LP's nonce uses of every swap but `self`. */
+  /** The LP's nonce uses of every swap but `self`, and of its own fund moves. */
   private nonceUses(now: number, self?: string): NonceUse[] {
-    return [...this.swaps.values()].filter((s) => s.id !== self).map((s) => ({ ...s, refundLeft: this.refundLeft(s, now) }));
+    this.ownMoves = this.ownMoves.filter((m) => m.fundedTo === undefined || m.fundedTo > now - 2 * 60 * 60_000);
+    return [...this.swaps.values(), ...this.ownMoves].filter((s) => s.id !== self).map((s) => ("taker" in s ? { ...s, refundLeft: this.refundLeft(s, now) } : s));
+  }
+
+  /**
+   * Runs one move of the LP's own funds that sends up to `nonces` HyperCore actions, counted against
+   * pending claims like a toCore funding. Null when it would leave a pending claim too little room.
+   */
+  async ownMove<T>(nonces: number, fn: (clock: Clock) => Promise<T>): Promise<T | null> {
+    const now = this.cfg.clock.now();
+    const m: NonceUse = { id: `own-${now}`, dir: "toCore", stage: "opening", fundedAt: now, coreNonces: nonces, futureNonces: 0, refundLeft: 0 };
+    if (claimRoom([...this.nonceUses(now), m]) < NONCE_MARGIN) return null;
+    this.ownMoves.push(m);
+    try {
+      return await fn(this.cfg.clock);
+    } finally {
+      m.fundedTo = this.cfg.clock.now();
+    }
+  }
+
+  /** True once the LP was told to stop. */
+  stopped(): boolean {
+    return this.halted;
+  }
+
+  /**
+   * The LP's balances less what its swaps and its own moves set aside: USDC on HyperCore perp (8
+   * decimals), USDC and HYPE on Elysium (HYPE net of the gas the swaps keep), and the fee cap used.
+   * `free` counts every set-aside and may go negative; `stock` counts only swaps a taker has paid
+   * into, so a reservation that costs nothing cannot steer prices or the LP's moves.
+   */
+  async free(): Promise<{ core: bigint; usdc: bigint; hype: bigint; feeCap: bigint; stock: { core: bigint; usdc: bigint } }> {
+    const now = this.cfg.clock.now();
+    const sum = { ...NONE, core: this.ownHold.core, usdc: this.ownHold.usdc };
+    const paid = { core: this.ownHold.core, usdc: this.ownHold.usdc };
+    for (const s of this.swaps.values()) {
+      const n = this.need(s, now);
+      sum.core += n.core;
+      sum.hype += n.hype;
+      sum.usdc += n.usdc;
+      sum.gas += n.gas;
+      if (s.paid || !["quoted", "held", "escrowed"].includes(s.stage)) {
+        paid.core += n.core;
+        paid.usdc += n.usdc;
+      }
+    }
+    const { have, feeCap } = await this.balances({ core: 1n, hype: 1n, usdc: 1n, gas: 1n });
+    return {
+      core: have.core - sum.core,
+      usdc: have.usdc - sum.usdc,
+      hype: have.hype - sum.hype - sum.gas * feeCap,
+      feeCap,
+      stock: { core: have.core - paid.core, usdc: have.usdc - paid.usdc },
+    };
+  }
+
+  /**
+   * Sets `amount` aside for a move of the LP's own funds (core in 8 decimals, usdc in 6) while it
+   * is sent, then checks nothing else needs it. Returns the release, or null (nothing set aside)
+   * when the LP no longer holds it free.
+   */
+  async setAsideOwn(amount: { core?: bigint; usdc?: bigint }): Promise<(() => void) | null> {
+    const core = amount.core ?? 0n;
+    const usdc = amount.usdc ?? 0n;
+    // Set before the balances are read: a swap asking meanwhile counts it, and this check counts that swap.
+    this.ownHold.core += core;
+    this.ownHold.usdc += usdc;
+    let released = false;
+    const release = () => {
+      if (released) return;
+      released = true;
+      this.ownHold.core -= core;
+      this.ownHold.usdc -= usdc;
+    };
+    try {
+      const f = await this.free();
+      // Only the sides this sets aside are judged.
+      if ((core > 0n && f.core < 0n) || (usdc > 0n && f.usdc < 0n)) {
+        release();
+        return null;
+      }
+    } catch (e) {
+      release();
+      throw e;
+    }
+    return release;
+  }
+
+  /** Set by the rebalancer: its moves on their way, which the skew counts on the side they go to. */
+  setTransit(t: { toCore: bigint; toElysium: bigint }) {
+    this.transitSeen = t;
+  }
+
+  /** Spreads of the two directions now: skewed by the LP's stock (its moves on their way included) when configured. */
+  async spreads(): Promise<{ toCore: bigint; toElysium: bigint }> {
+    const spread = this.cfg.spreadBps;
+    const share = this.cfg.skewShare;
+    if (share === undefined) return { toCore: spread, toElysium: spread };
+    if (!this.stockSeen || Date.now() - this.stockSeen.at > 5_000) {
+      // Stock that cannot be read prices at the plain spread; a short LP still refuses below.
+      const f = await this.free().catch(() => null);
+      if (!f) return { toCore: spread, toElysium: spread };
+      const pos = (v: bigint) => (v > 0n ? v : 0n);
+      this.stockSeen = { at: Date.now(), core: pos(f.stock.core) / 100n, usdc: pos(f.stock.usdc) };
+    }
+    return skewedSpreads(spread, this.stockSeen.core + this.transitSeen.toCore, this.stockSeen.usdc + this.transitSeen.toElysium, share);
   }
 
   /** Why a new toCore swap from `taker` is refused, or null. `self` is the swap asking, when it already exists. */
@@ -690,7 +831,8 @@ export class LpEngine {
 
   private async price(dir: Direction, token: Address, usdc: string): Promise<bigint> {
     const usdc8 = parseUnits(usdc, 8);
-    const spread = this.cfg.spreadBps;
+    // Only USDC is priced by the LP's USDC stock; HYPE keeps the plain spread.
+    const spread = token === HYPE ? this.cfg.spreadBps : (await this.spreads())[dir];
     let base: bigint;
     if (token === HYPE) {
       const mids = (await info(this.cfg.network, { type: "allMids" })) as Record<string, string>;

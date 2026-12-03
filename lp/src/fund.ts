@@ -5,7 +5,6 @@ import { existsSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
 import {
   type Clock,
   USDC_TOKEN,
-  info,
   iocOrder,
   isStandard,
   setStandardMode,
@@ -24,60 +23,43 @@ import {
   type Hex,
   type LocalAccount,
   type PublicClient,
-  TransactionReceiptNotFoundError,
-  WaitForTransactionReceiptTimeoutError,
-  createPublicClient,
-  createWalletClient,
-  defineChain,
   encodeAbiParameters,
   encodeFunctionData,
   erc20Abi,
   formatEther,
   formatUnits,
-  http,
   keccak256,
-  parseAbi,
   parseEther,
-  parseTransaction,
   parseUnits,
-  size,
 } from "viem";
 import { GAS } from "./engine.js";
-import { EVM_ROUTER, EVM_USDC, HYPEREVM_CHAIN_ID, HYPEREVM_RPC, HYPE_SYSTEM, INBOX, NETWORK, USDC, USDC_SYSTEM } from "./mainnet.js";
+import {
+  CORE_TO_EVM_GAS,
+  EVM_GAS,
+  INBOX_ABI,
+  MAX_HYPE_USDC,
+  ROUTER_ABI,
+  SPOT_KEEP,
+  hyperEvm,
+  hypeMarket,
+  hypeOrder,
+  landed as landedOn,
+  sleep,
+  spotFree,
+  ticket as ticketFor,
+  u8,
+  usdcGateways,
+  weiTo8,
+} from "./hyper.js";
+import { EVM_ROUTER, EVM_USDC, HYPE_SYSTEM, INBOX, NETWORK, USDC, USDC_SYSTEM } from "./mainnet.js";
 
 /** Elysium gas the LP keeps: about 20 swaps at the current fee, never below the floor. */
 const LP_SWAPS = 20n;
-const LP_GAS = LP_SWAPS * (GAS.approve + GAS.lock + GAS.refund + 2n * GAS.poke) + 300_000n;
-const GAS_FLOOR = parseEther("0.02");
-/** HyperEVM gas units of the LP's own transactions there (budgets above what such calls use). */
-const EVM_GAS = { deposit: 150_000n, approve: 80_000n, outbound: 400_000n };
-/** A HyperCore to HyperEVM transfer costs 200k gas at HyperEVM's base fee; room for three. */
-const CORE_TO_EVM_GAS = 200_000n;
-const SPOT_KEEP = parseUnits("0.01", 8);
-/** HyperCore refuses spot orders below 10 USDC; more than this is never spent on gas. */
-const MIN_ORDER_USDC = 10.5;
-const MAX_HYPE_USDC = 30;
-const NODE_INTERFACE: Address = "0x00000000000000000000000000000000000000C8";
-const INBOX_ABI = parseAbi([
-  "function depositEth() payable returns (uint256)",
-  "function calculateRetryableSubmissionFee(uint256 dataLength, uint256 baseFee) view returns (uint256)",
-]);
-const ROUTER_ABI = parseAbi([
-  "function getGateway(address token) view returns (address)",
-  "function counterpartGateway() view returns (address)",
-  "function getOutboundCalldata(address token, address from, address to, uint256 amount, bytes data) view returns (bytes)",
-  "function outboundTransfer(address token, address to, uint256 amount, uint256 maxGas, uint256 gasPriceBid, bytes data) payable returns (bytes)",
-  "function estimateRetryableTicket(address sender, uint256 deposit, address to, uint256 l2CallValue, address excessFeeRefundAddress, address callValueRefundAddress, bytes data)",
-]);
+export const LP_GAS = LP_SWAPS * (GAS.approve + GAS.lock + GAS.refund + 2n * GAS.poke) + 300_000n;
+export const GAS_FLOOR = parseEther("0.02");
 
-const u8 = (v: string) => parseUnits(v, 8);
 const max = (a: bigint, b: bigint) => (a > b ? a : b);
 const pos = (v: bigint) => max(v, 0n);
-/** HYPE in wei to HyperCore's 8 decimals, rounded up. */
-const weiTo8 = (wei: bigint) => (wei + 10n ** 10n - 1n) / 10n ** 10n;
-const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
-/** Five significant figures and at most `decimals` decimals, without trailing zeros. */
-const price = (x: number, decimals: number) => Number(Number(x.toPrecision(5)).toFixed(decimals)).toString();
 
 /** Puts the account in standard mode (perp and spot apart), which the LP agent requires, after a yes. */
 export async function ensureStandard(account: LocalAccount, clock: Clock, say: (line: string) => void, confirm: () => Promise<boolean>): Promise<boolean> {
@@ -111,14 +93,7 @@ export interface FundContext {
 export async function fund(c: FundContext): Promise<"moved" | "nothing" | "declined"> {
   const P = c.account;
   const say = c.say;
-  const hyperEvm = defineChain({
-    id: HYPEREVM_CHAIN_ID,
-    name: "HyperEVM",
-    nativeCurrency: { name: "HYPE", symbol: "HYPE", decimals: 18 },
-    rpcUrls: { default: { http: [HYPEREVM_RPC] } },
-  });
-  const evm = createPublicClient({ chain: hyperEvm, transport: http(HYPEREVM_RPC) });
-  const evmWallet = createWalletClient({ account: P, chain: hyperEvm, transport: http(HYPEREVM_RPC) });
+  const { evm, wallet: evmWallet } = hyperEvm(P);
   const ely = c.elysium;
   const HYPE_DEPOSIT = `${c.dir}/fund-hype-deposit.json`;
   const USDC_DEPOSIT = `${c.dir}/fund-usdc-deposit.json`;
@@ -127,11 +102,7 @@ export async function fund(c: FundContext): Promise<"moved" | "nothing" | "decli
   const elyUsdc = () => ely.readContract({ address: USDC, abi: erc20Abi, functionName: "balanceOf", args: [P.address] });
   const evmHype = () => evm.getBalance({ address: P.address });
   const evmUsdc = () => evm.readContract({ address: EVM_USDC, abi: erc20Abi, functionName: "balanceOf", args: [P.address] });
-  const spot8 = async (coin: string) => {
-    const s = (await info(NETWORK, { type: "spotClearinghouseState", user: P.address.toLowerCase() })) as { balances: { coin: string; total: string; hold: string }[] };
-    const b = s.balances.find((x) => x.coin === coin);
-    return b ? u8(b.total) - u8(b.hold) : 0n;
-  };
+  const spot8 = (coin: string) => spotFree(P.address, coin);
   const until = async (what: string, check: () => Promise<boolean>, timeoutMs: number, everyMs = 5_000) => {
     const end = Date.now() + timeoutMs;
     let last = Date.now();
@@ -145,33 +116,7 @@ export async function fund(c: FundContext): Promise<"moved" | "nothing" | "decli
     }
   };
 
-  /**
-   * True once a recorded HyperEVM tx succeeded, false when it reverted. The signed tx is sent again
-   * first, so one that never left can still be mined; a second tx is never signed for its nonce.
-   */
-  const landed = async (raw: Hex) => {
-    const hash = keccak256(raw);
-    const mined = await evm.getTransactionReceipt({ hash }).catch((e) => {
-      if (e instanceof TransactionReceiptNotFoundError) return null;
-      throw e;
-    });
-    if (mined) return mined.status === "success";
-    const refusal = await evm.sendRawTransaction({ serializedTransaction: raw }).then(
-      () => "",
-      (e) => String((e as { details?: string }).details ?? e).slice(0, 160),
-    );
-    try {
-      return (await evm.waitForTransactionReceipt({ hash, timeout: 120_000 })).status === "success";
-    } catch (e) {
-      if (!(e instanceof WaitForTransactionReceiptTimeoutError)) throw e;
-      if ((await evm.getTransactionCount({ address: P.address, blockTag: "latest" })) > (parseTransaction(raw).nonce ?? 0)) {
-        const late = await evm.waitForTransactionReceipt({ hash, timeout: 60_000 }).catch(() => null);
-        if (late) return late.status === "success";
-        throw new Error(`the HyperEVM nonce of tx ${hash} is spent but its receipt is not found; check it on a HyperEVM explorer`);
-      }
-      throw new Error(`HyperEVM tx ${hash} is not mined and its nonce is still free${refusal ? ` (resend refused: ${refusal})` : ""}; run fund again later`);
-    }
-  };
+  const landed = (raw: Hex) => landedOn(evm, P.address, raw);
   /** Signs a HyperEVM tx and records it before sending it. */
   const sendRecorded = async (to: Address, data: Hex, value: bigint, record: (raw: Hex) => void) => {
     const raw = await evmWallet.signTransaction(await evmWallet.prepareTransactionRequest({ to, data, value }));
@@ -204,20 +149,8 @@ export async function fund(c: FundContext): Promise<"moved" | "nothing" | "decli
   if (!(await ensureStandard(P, c.clock, say, c.confirm))) return "declined";
 
   // --- the plan, at live prices ---
-  const meta = (await info(NETWORK, { type: "spotMeta" })) as {
-    tokens: { name: string; index: number; tokenId: string; szDecimals: number; weiDecimals: number }[];
-    universe: { name: string; index: number; tokens: number[] }[];
-  };
-  const hype = meta.tokens.filter((t) => t.name === "HYPE");
-  const usdc = meta.tokens.find((t) => t.name === "USDC");
-  if (hype.length !== 1 || !usdc || hype[0]!.weiDecimals !== 8) throw new Error("spotMeta has no single 8-decimal HYPE token");
-  if (`USDC:${usdc.tokenId}` !== USDC_TOKEN[NETWORK]) throw new Error(`spotMeta USDC is ${usdc.tokenId}`);
-  const token = hype[0]!;
-  const pair = meta.universe.find((x) => x.tokens[0] === token.index && x.tokens[1] === usdc.index);
-  if (!pair) throw new Error("no HYPE/USDC spot pair");
-  const book = (await info(NETWORK, { type: "l2Book", coin: pair.name })) as { levels: { px: string; sz: string }[][] };
-  const ask = Number(book.levels[1]?.[0]?.px);
-  if (!(ask > 0)) throw new Error(`no asks on ${pair.name}`);
+  const market = await hypeMarket();
+  const { token, pair } = market;
 
   const elyFee = (await ely.estimateFeesPerGas()).maxFeePerGas;
   const evmFee = (await evm.estimateFeesPerGas()).maxFeePerGas;
@@ -231,21 +164,9 @@ export async function fund(c: FundContext): Promise<"moved" | "nothing" | "decli
   const capital = (perp8 + spotUsdc8) / 100n + onEly + onEvmUsdc;
 
   // The router's gateway for USDC; a deposit to Elysium is a retryable ticket paid in HYPE.
-  const gateway = (await evm.readContract({ address: EVM_ROUTER, abi: ROUTER_ABI, functionName: "getGateway", args: [EVM_USDC] })) as Address;
-  const childGateway = (await evm.readContract({ address: gateway, abi: ROUTER_ABI, functionName: "counterpartGateway" })) as Address;
-  const ticket = async (amount: bigint) => {
-    const calldata = (await evm.readContract({ address: gateway, abi: ROUTER_ABI, functionName: "getOutboundCalldata", args: [EVM_USDC, P.address, P.address, amount, "0x"] })) as Hex;
-    const parentFee = (await evm.getBlock()).baseFeePerGas ?? (await evm.getGasPrice());
-    const submission = (await evm.readContract({ address: INBOX, abi: INBOX_ABI, functionName: "calculateRetryableSubmissionFee", args: [BigInt(size(calldata)), parentFee] })) * 4n;
-    const estimate = await ely.estimateGas({
-      to: NODE_INTERFACE,
-      data: encodeFunctionData({ abi: ROUTER_ABI, functionName: "estimateRetryableTicket", args: [gateway, parseEther("0.01"), childGateway, 0n, P.address, P.address, calldata] }),
-    });
-    const maxGas = estimate * 2n;
-    const gasPriceBid = (await ely.getGasPrice()) * 3n;
-    if (gasPriceBid === 0n) throw new Error("Elysium reports a zero gas price; a ticket bid of 0 cannot redeem by itself");
-    return { maxGas, gasPriceBid, value: submission + maxGas * gasPriceBid };
-  };
+  const gateways = await usdcGateways(evm);
+  const gateway = gateways.gateway;
+  const ticket = (amount: bigint) => ticketFor(evm, ely, P.address, gateways, amount);
 
   // HYPE first (its cost comes out of the capital), then the USDC share for Elysium.
   const hypeOnly = deliver > 0n ? EVM_GAS.deposit * evmFee : 0n;
@@ -257,15 +178,7 @@ export async function fund(c: FundContext): Promise<"moved" | "nothing" | "decli
     const moving = deliver + evmNeed > onEvmHype || usdcToEvm > 0n;
     const hypeToEvm = weiTo8(pos(deliver + evmNeed + (moving ? 3n * CORE_TO_EVM_GAS * evmFee : 0n) - onEvmHype));
     const missing = moving ? pos(hypeToEvm + SPOT_KEEP - spotHype) : 0n;
-    let buy: { size: string; limit: string; cost: number } | null = null;
-    if (missing > 0n) {
-      const stepSz = 10 ** token.szDecimals;
-      const sz = Math.ceil(Math.max(Number(formatUnits(missing, 8)) * 1.01, MIN_ORDER_USDC / ask) * stepSz) / stepSz;
-      const limit = price(ask * 1.02, 8 - token.szDecimals);
-      let sizeStr = sz.toFixed(token.szDecimals);
-      if (sizeStr.includes(".")) sizeStr = sizeStr.replace(/0+$/, "").replace(/\.$/, "");
-      buy = { size: sizeStr, limit, cost: sz * Number(limit) };
-    }
+    const buy = missing > 0n ? hypeOrder(market, missing) : null;
     return { evmNeed, usdcToEvm, hypeToEvm, buy };
   };
   // The share is taken of what is left once the HYPE for gas is paid.
